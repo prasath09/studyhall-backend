@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS deposit_refund_proofs (voucher_number VARCHAR(160) PRIMARY KEY,mime VARCHAR(100) NOT NULL,encrypted_file MEDIUMTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

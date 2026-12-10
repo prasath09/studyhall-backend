@@ -1,0 +1,21 @@
+{
+  "name": "wayforward-studyhall-api",
+  "version": "1.16.0",
+  "private": true,
+  "description": "Wayforward Study Centre API with accounting exports and WhatsApp Cloud API integration",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "npm install --omit=dev --no-audit --no-fund",
+    "test": "node --test tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mysql2": "3.26.0"
+  }
+}
