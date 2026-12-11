@@ -1,3 +1,9 @@
+# Wayforward Studyhall v1.16.1
+
+**Current instructions:** See [DEPLOYMENT-v1.16.1.md](DEPLOYMENT-v1.16.1.md). The release uses authenticated staff sessions; older instructions below describe previous versions and must not be used for current authentication settings.
+
+---
+
 # v1.15.0 release note
 
 See DEPLOYMENT-v1.15.0.md for the new WhatsApp payment workflow, staging configuration and acceptance checklist. Older release notes below are retained for reference.

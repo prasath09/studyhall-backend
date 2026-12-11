@@ -20,8 +20,12 @@ const { promisify } = require('node:util');
 const express = require('express');
 const cors = require('cors');
 const mysql = require('mysql2/promise');
+const {createStaffAuth,isPublicRpc}=require('./staff-auth');
 
 const app = express();
+const staffAuth=createStaffAuth({username:process.env.STUDYHALL_ADMIN_USERNAME,password:process.env.STUDYHALL_ADMIN_PASSWORD});
+const backgroundJobs=String(process.env.STUDYHALL_BACKGROUND_JOBS||'false').toLowerCase()==='true';
+const whatsappWebhooksEnabled=String(process.env.STUDYHALL_WHATSAPP_WEBHOOKS||'false').toLowerCase()==='true';
 const PORT = Number(process.env.PORT || 3000);
 const ORG_NAME = process.env.ORGANISATION_NAME || 'Wayforward Study Centre';
 const DAILY_FEE = Number(process.env.DAILY_WALKIN_FEE || 75);
@@ -29,10 +33,10 @@ const DEFAULT_MONTHLY_FEE = Number(process.env.DEFAULT_MONTHLY_FEE || 1800);
 const DEFAULT_DEPOSIT = Number(process.env.DEFAULT_REFUNDABLE_DEPOSIT || 1000);
 const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './private_uploads');
 const BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || './private_backups');
-// Keyless staging build: keep a private persistent file-signing/encryption secret.
+// Authenticated staging build: keep a private persistent file-signing/encryption secret.
 const stagingMode = String(process.env.WHATSAPP_MODE || 'test').trim().toLowerCase();
 if (stagingMode !== 'test') {
-  throw new Error('v1.16.0 keyless staging requires WHATSAPP_MODE=test. Do not deploy with real student data.');
+  throw new Error('v1.16.1 staging requires WHATSAPP_MODE=test.');
 }
 process.env.WHATSAPP_MODE = stagingMode;
 console.log('Studyhall staging mode: test (recipient allowlist enforced)');
@@ -54,6 +58,10 @@ function loadLocalFileSecret() {
   return secret;
 }
 const FILE_URL_SECRET = loadLocalFileSecret();
+// Separate new link signatures from the old encryption key. Existing encrypted
+// documents keep their current key; previously shared signed links must be reissued.
+const LINK_SIGNING_SECRET=String(process.env.STUDYHALL_LINK_SIGNING_SECRET||'');
+if(LINK_SIGNING_SECRET.length<32||LINK_SIGNING_SECRET===FILE_URL_SECRET||/^(replace|change|your_|example)/i.test(LINK_SIGNING_SECRET))throw new Error('Set a new private STUDYHALL_LINK_SIGNING_SECRET of at least 32 characters, distinct from FILE_URL_SECRET');
 const BACKUP_RESTORE_KEY = process.env.BACKUP_RESTORE_KEY || '';
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -90,8 +98,9 @@ const pool = mysql.createPool({
   decimalNumbers: true
 });
 
-const allowedOrigins = String(process.env.FRONTEND_ORIGINS || '*')
+const allowedOrigins = String(process.env.FRONTEND_ORIGINS || '')
   .split(',').map(value => value.trim()).filter(Boolean);
+if(!allowedOrigins.length||allowedOrigins.includes('*')||allowedOrigins.some(o=>{try{const u=new URL(o);return u.protocol!=='https:'||u.origin!==o;}catch(_){return true;}}))throw new Error('FRONTEND_ORIGINS must list exact HTTPS origins (no wildcard or paths)');
 
 const WA_INSTANCE = crypto.randomUUID();
 const WA_STARTED = new Date().toISOString();
@@ -102,7 +111,7 @@ const waPaths = ['/api/whatsapp/webhook','/webhook'];
 app.use((req,res,next)=>{
   if(waPaths.includes(req.path)) {
     const requestId=crypto.randomUUID();
-    res.set('X-Studyhall-Version','1.16.0');
+    res.set('X-Studyhall-Version','1.16.1');
     res.set('X-Studyhall-Instance',WA_INSTANCE);
     res.set('X-Studyhall-Request',requestId);
     res.set('Cache-Control','no-store');
@@ -111,18 +120,10 @@ app.use((req,res,next)=>{
   }
   next();
 });
-app.get('/api/whatsapp/diagnostics',(req,res)=>{
-  res.set('Cache-Control','no-store');
-  const supplied=Buffer.from(String(req.get('authorization')||''));
-  const expected=Buffer.from('Bearer '+WA_DIAG_KEY);
-  if(WA_DIAG_KEY.length<32)return res.sendStatus(503);
-  if(supplied.length!==expected.length||!crypto.timingSafeEqual(supplied,expected))return res.sendStatus(401);
-  return res.json({version:'1.16.0',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
-});
 app.disable('x-powered-by');
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) return callback(null, true);
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
     return callback(new Error('This frontend origin is not allowed by CORS.'));
   },
   methods: ['GET', 'POST', 'OPTIONS'],
@@ -132,6 +133,24 @@ app.use(cors({
 
 app.use(express.json({ limit: '9mb', verify: (req, _res, buffer) => { req.rawBody = Buffer.from(buffer); } }));
 app.use(express.urlencoded({ extended: false, limit: '9mb' }));
+// Login/logout/session routes and diagnostics. CORS runs before authentication.
+app.post('/api/auth/login',(req,res)=>{
+  res.set('Cache-Control','no-store');
+  const result=staffAuth.login(req.body?.username,req.body?.password);
+  if(result.status!==200)return res.status(result.status).json({success:false,message:result.message});
+  return res.json({success:true,token:result.token,expiresAt:result.expiresAt,username:result.username});
+});
+app.get('/api/auth/session',(req,res)=>{
+  res.set('Cache-Control','no-store');
+  return staffAuth.verify(req)?res.json({success:true}):res.status(401).json({success:false,message:'Admin login required'});
+});
+app.post('/api/auth/logout',(req,res)=>{res.set('Cache-Control','no-store');staffAuth.logout(req);return res.json({success:true});});
+app.get('/api/whatsapp/diagnostics',(req,res)=>{
+  res.set('Cache-Control','no-store');
+  if(!staffAuth.verify(req))return res.status(401).json({success:false,message:'Admin login required'});
+  return res.json({version:'1.16.1',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
+});
+
 app.use((_req, res, next) => {
   if (restoreInProgress) return res.status(503).json({ success: false, message: 'A database restore is in progress. Retry after it finishes.' });
   return next();
@@ -181,12 +200,28 @@ function createBusinessId(prefix, branchId) {
 }
 
 function signFileId(fileId) {
-  return crypto.createHmac('sha256', FILE_URL_SECRET).update(fileId).digest('hex');
+  return crypto.createHmac('sha256', LINK_SIGNING_SECRET).update(fileId).digest('hex');
 }
 
 function publicFileUrl(fileId, baseUrl) {
   const base = PUBLIC_BASE_URL || baseUrl || '';
   return `${base}/api/files/${encodeURIComponent(fileId)}?sig=${signFileId(fileId)}`;
+}
+
+function refreshStoredUploadLinks(value) {
+  if(Array.isArray(value))return value.map(refreshStoredUploadLinks);
+  if(!value||typeof value!=='object'||value instanceof Date||Buffer.isBuffer(value))return value;
+  for(const [key,item] of Object.entries(value)){
+    if(typeof item==='string'&&/^(photoUrl|photo_url|receiptImageUrl|receipt_image_url|aadhaarDocumentUrl|aadhaar_document_url)$/i.test(key)){
+      try{const url=new URL(item),hosts=new Set(['s9lghpnkdn.c39.airoapp.ai']);if(PUBLIC_BASE_URL)hosts.add(new URL(PUBLIC_BASE_URL).hostname);
+        if(hosts.has(url.hostname)&&/^\/api\/files\/[^/]+$/.test(url.pathname)){
+          const id=decodeURIComponent(url.pathname.split('/').pop());
+          if(/^[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(id))value[key]=publicFileUrl(id,PUBLIC_BASE_URL);
+        }
+      }catch(_){} // Keep external/legacy references intact; never mint links for them.
+    }else if(item&&typeof item==='object')value[key]=refreshStoredUploadLinks(item);
+  }
+  return value;
 }
 
 function requestBaseUrl(req) {
@@ -213,6 +248,7 @@ function decodeDataUrl(fileData, allowedTypes, maxBytes, label) {
 async function savePrivateUpload(fileData, { allowedTypes, maxBytes, label, prefix, baseUrl }) {
   const decoded = decodeDataUrl(fileData, allowedTypes, maxBytes, label);
   if (!decoded) return { fileId: '', fileUrl: '' };
+  if(!validMedia(decoded.buffer,decoded.mimeType))throw new Error(`${label} file content does not match the selected file type.`);
   const extensionByMime = {
     'application/pdf': '.pdf', 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp'
   };
@@ -2227,9 +2263,13 @@ async function submitPublicPaymentReceipt(formData, baseUrl) {
   const branchId = cleanText(data.branchId, 40);
   const seatNumber = Number(data.seatNumber);
   const feeMonth = cleanText(data.feeMonth, 7);
+  const mobile=cleanPhone(data.mobileNumber);
+  if(!isIndianMobile(mobile))throw new Error('Enter your registered 10-digit mobile number.');
   if (!branchId) throw new Error('Select a branch.');
   if (!Number.isInteger(seatNumber) || seatNumber < 1) throw new Error('Enter a valid seat number.');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(feeMonth)) throw new Error('Select the bill month.');
+  const [[match]]=await pool.execute("SELECT member_id FROM members WHERE branch_id=? AND seat_number=? AND mobile_number=? AND membership_status NOT IN ('Terminated','Left') LIMIT 1",[branchId,seatNumber,mobile]);
+  if(!match)throw new Error('Unable to verify the receipt details. Check your registered mobile, branch and seat.');
   const image = await savePrivateUpload(data.receiptImage, {
     allowedTypes: ['image/jpeg', 'image/png', 'image/webp'],
     maxBytes: 5 * 1024 * 1024,
@@ -2247,9 +2287,9 @@ async function submitPublicPaymentReceipt(formData, baseUrl) {
               m.branch_name AS branchName, m.student_name AS studentName, m.mobile_number AS mobileNumber,
               m.seat_number AS seatNumber
          FROM members m WHERE m.branch_id = ? AND m.seat_number = ?
-          AND m.membership_status NOT IN ('Terminated','Left') LIMIT 1`, [branchId, seatNumber]
+          AND m.mobile_number=? AND m.member_id=? AND m.membership_status NOT IN ('Terminated','Left') LIMIT 1 FOR UPDATE`, [branchId, seatNumber, mobile,match.member_id]
     );
-    if (!members.length) throw new Error('No active member was found for this branch and seat number.');
+    if (!members.length) throw new Error('Unable to verify the receipt details. Check your registered mobile, branch and seat.');
     const member = members[0];
     const [pending] = await connection.execute(
       `SELECT receipt_upload_id FROM payment_receipts
@@ -2269,10 +2309,10 @@ async function submitPublicPaymentReceipt(formData, baseUrl) {
        image.fileUrl, image.fileId]
     );
     await connection.commit();
-    if (data.whatsappOptIn) await saveWhatsAppConsentSafely(member.mobileNumber, member.studentName, member.branchId, 'Public payment receipt form');
+    // Mobile matching is not proof of control; do not change existing WhatsApp consent from this public form.
     const whatsapp = await sendWhatsAppSafely({ phone: member.mobileNumber, name: member.studentName, eventKey: 'payment_upload_received',
       message: `Your payment receipt for ${monthLabel(feeMonth)} was received and is awaiting verification. This upload is not yet a confirmed payment.`, reference: receiptId });
-    return { success: true, receiptNumber: receiptId, studentName: member.studentName,
+    return { success: true, receiptNumber: receiptId,
       branchName: member.branchName, feeMonth,
       whatsappStatus: whatsapp.status, message: 'Receipt sent successfully and is awaiting admin verification.' };
   } catch (error) {
@@ -2433,7 +2473,7 @@ function waLog(event, details = {}) {
 }
 function waText(value) {
   let text=String(value || '');
-  for(const secret of [WHATSAPP_ACCESS_TOKEN,WHATSAPP_APP_SECRET,WHATSAPP_VERIFY_TOKEN,FILE_URL_SECRET])if(secret)text=text.split(secret).join('[SECRET REDACTED]');
+  for(const secret of [WHATSAPP_ACCESS_TOKEN,WHATSAPP_APP_SECRET,WHATSAPP_VERIFY_TOKEN,FILE_URL_SECRET,LINK_SIGNING_SECRET,process.env.STUDYHALL_ADMIN_PASSWORD])if(secret)text=text.split(secret).join('[SECRET REDACTED]');
   return text.replace(/https?:\/\/[^\s]+/gi, '[URL REDACTED]').slice(0, 2000);
 }
 function waError(error) {
@@ -2882,6 +2922,7 @@ async function processWhatsAppWebhook(payload) {
 }
 
 app.get(['/api/whatsapp/webhook','/webhook'], (req, res) => {
+  if(!whatsappWebhooksEnabled)return res.sendStatus(503);
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
@@ -2892,6 +2933,7 @@ app.get(['/api/whatsapp/webhook','/webhook'], (req, res) => {
 });
 
 app.post(['/api/whatsapp/webhook','/webhook'], asyncRoute(async (req, res) => {
+  if(!whatsappWebhooksEnabled)return res.sendStatus(503);
   waLog('WEBHOOK_POST',{path:req.path,signaturePresent:!!req.get('x-hub-signature-256'),bytes:req.rawBody?.length||0});
   if (!WHATSAPP_APP_SECRET) {waLog('WEBHOOK_SIGNATURE_FAILED',{reason:'App secret missing'});return res.status(503).json({ success: false, message: 'WhatsApp webhook signature verification is not configured.' });}
   const signature = String(req.get('x-hub-signature-256') || '');
@@ -2905,7 +2947,7 @@ app.post(['/api/whatsapp/webhook','/webhook'], asyncRoute(async (req, res) => {
   return res.sendStatus(200);
 }));
 
-// WhatsApp pre-admission and post-admission workflows (v1.16.0).
+// WhatsApp pre-admission and post-admission workflows (v1.16.1).
 const ADMISSION_FRONTEND = String(process.env.STUDYHALL_FRONTEND_URL || 'https://prasath09.github.io/studyhall').replace(/\/$/,'');
 // Public registration forms are served by this backend, independently of GitHub Pages.
 const PUBLIC_FORM_BASE = String(process.env.STUDYHALL_PUBLIC_FORM_URL || ADMISSION_FRONTEND).replace(/\/$/,'');
@@ -3200,13 +3242,13 @@ async function saveAdmissionReminderSettings(data){const hour=Number(data.hour),
 async function wpAdmissionOffer(r,contact){const [[a]]=await pool.execute("SELECT * FROM wa_admissions WHERE request_id=? AND status IN ('Awaiting Payment','Receipt Review')",[r.reference_id]);if(!a||!a.held_seat)return {success:false,status:'No active admission payment'};const [[consent]]=await pool.execute('SELECT consent_status FROM whatsapp_contacts WHERE phone_e164=?',[a.phone]);if(consent?.consent_status!=='Opted In')return {success:false,status:'No consent'};const [[v]]=await pool.execute("SELECT COALESCE(SUM(IF(status='Verified',fee_paid+deposit_paid,0)),0) paid,SUM(status='Received') waiting FROM wa_admission_receipts WHERE request_id=?",[a.request_id]);const amount=Math.max(0,Number(a.fee_collect)+Number(a.deposit_collect)-Number(v.paid));if(!amount||Number(v.waiting)>0)return {success:false,status:'Payment already verified or in review'};const text=`Approved seat ${a.held_seat}. Approved first-month fee ₹${wpMoney(a.fee_due)}; deposit ₹${wpMoney(a.deposit_due)}; monthly fee thereafter ₹${wpMoney(a.monthly_fee)}. Outstanding approved admission payment ₹${wpMoney(amount)}. Choose payment mode or reply PAY.`;if(contact.age!=null&&contact.age>=0&&contact.age<23*3600+55*60)return sendWhatsAppSessionMessage(a.phone,a.display_name,'admission_payment_offer',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:`WPA:UPI:${a.request_id}`,title:'Pay by UPI'}},{type:'reply',reply:{id:`WPA:CASH:${a.request_id}`,title:'Pay by Cash'}}]}});return sendWhatsAppNotification({phone:a.phone,name:a.display_name,eventKey:'admission_payment_offer',message:text,reference:a.request_id});}
 async function wpAdmissionInbound(phone,name,message,normalized,interactiveId){if(!interactiveId.startsWith('WPA:')&&normalized!=='PAY')return false;const [[a]]=await pool.execute("SELECT * FROM wa_admissions WHERE active_phone=? AND status IN ('Awaiting Payment','Receipt Review')",[phone]);if(!a)return interactiveId.startsWith('WPA:');if(normalized==='PAY'&&!interactiveId){await wpAdmissionOffer({reference_id:a.request_id},{age:0});return true;}const [,mode,id]=interactiveId.split(':');if(id!==a.request_id||!['UPI','CASH'].includes(mode))return true;const [[contact]]=await pool.execute('SELECT consent_status FROM whatsapp_contacts WHERE phone_e164=?',[phone]);if(contact?.consent_status!=='Opted In')return true;const c=await pool.getConnection();let amount;try{await c.beginTransaction();const [[r]]=await c.execute("SELECT * FROM wa_admissions WHERE request_id=? AND phone=? FOR UPDATE",[id,phone]);if(!r||r.status!=='Awaiting Payment'||!r.held_seat)throw new Error('Admission payment already in review or closed.');const [[v]]=await c.execute("SELECT COALESCE(SUM(IF(status='Verified',fee_paid+deposit_paid,0)),0) paid,SUM(status='Received') waiting FROM wa_admission_receipts WHERE request_id=?",[id]);amount=Math.max(0,Number(r.fee_collect)+Number(r.deposit_collect)-Number(v.paid));if(!amount||Number(v.waiting)>0)throw new Error('Payment already in review or cleared.');if(mode==='CASH'){await c.execute("INSERT INTO wa_admission_receipts(receipt_id,request_id,message_id,mime,encrypted_file) VALUES (?,?,?,'cash','')",[createBusinessId('WRP',r.branch_id),id,message.id]);await c.execute("UPDATE wa_admissions SET status='Receipt Review',hold_until=NULL WHERE request_id=?",[id]);}await c.commit();}catch(e){await c.rollback();await sendWhatsAppSessionMessage(phone,name,'admission_payment_error',e.message);return true;}finally{c.release();}await saveWhatsAppSession(phone,name,a.branch_id,'Idle');await sendWhatsAppSessionMessage(phone,name,'admission_payment_mode',mode==='CASH'?`Cash payment request ₹${wpMoney(amount)} recorded. Give cash to the branch administrator. Payment confirmation will follow actual verification; official receipt after final admission.`:`Pay ₹${wpMoney(amount)} to UPI ${ADMISSION_UPI}. Send screenshot in this chat. Do not pay twice.`);return true;}
 
-// v1.16.0: WhatsApp member payment requests. All ledger writes reuse existing accounting transactions.
+// v1.16.1: WhatsApp member payment requests. All ledger writes reuse existing accounting transactions.
 const WP_KEY = String(process.env.WHATSAPP_PAYMENT_ADMIN_KEY || WA_DIAG_KEY || '');
 const wpHash = x=>crypto.createHash('sha256').update(String(x)).digest('hex');
 const wpRef = x=>cleanText(x,160).replace(/\s+/g,'').toUpperCase();
 const wpMoney = x=>Number(x||0).toFixed(2);
-function wpReceiptUrl(receipt){const expires=String(Math.floor(Date.now()/1000)+30*86400),sig=crypto.createHmac('sha256',FILE_URL_SECRET).update(`wa-receipt|${receipt}|${expires}`).digest('hex');return `${PUBLIC_BASE_URL||'https://s9lghpnkdn.c39.airoapp.ai'}/wa-receipt?receipt=${encodeURIComponent(receipt)}&expires=${expires}&sig=${sig}`;}
-function wpAdmin(req){const a=Buffer.from(String(req.get('authorization')||'')),b=Buffer.from('Bearer '+WP_KEY);if(WP_KEY.length<32||a.length!==b.length||!crypto.timingSafeEqual(a,b)){const e=new Error('WhatsApp payment admin key required');e.statusCode=401;throw e;}}
+function wpReceiptUrl(receipt){const expires=String(Math.floor(Date.now()/1000)+30*86400),sig=crypto.createHmac('sha256',LINK_SIGNING_SECRET).update(`wa-receipt|${receipt}|${expires}`).digest('hex');return `${PUBLIC_BASE_URL||'https://s9lghpnkdn.c39.airoapp.ai'}/wa-receipt?receipt=${encodeURIComponent(receipt)}&expires=${expires}&sig=${sig}`;}
+function wpAdmin(req){if(req.staffAuthenticated!==true){const e=new Error('Admin session required');e.statusCode=401;throw e;}}
 function wpNextMonth(day){const d=new Date(day.slice(0,7)+'-01T12:00:00Z');d.setUTCMonth(d.getUTCMonth()+1);return d.toISOString().slice(0,7);}
 async function wpBalance(c,m,kind,month){if(!m||!['Active','Expired'].includes(m.membership_status))return 0;if(kind==='deposit'){const [[a]]=await c.execute("SELECT deposit_due FROM wa_admissions WHERE member_id=? AND status='Completed'",[m.member_id]);if(!a)return 0;const [[d]]=await c.execute('SELECT COALESCE(SUM(deposit_received),0) paid,COALESCE(SUM(refund_amount+deduction_amount),0) adjusted FROM deposits WHERE member_id=?',[m.member_id]);return Number(d.adjusted)>0?0:Math.max(0,Number(a.deposit_due)-Number(d.paid));}if(month<dateValueKey(m.joining_date).slice(0,7))return 0;if(m.application_id)await subEnsure();const plan=await subPlan(c,m);if(plan.declared_end&&month>dateValueKey(plan.declared_end).slice(0,7))return 0;const [[declined]]=await c.execute("SELECT COUNT(*) n FROM renewal_intents WHERE member_id=? AND renewal_month=? AND interest_status='Not Interested'",[m.member_id,month+'-01']);if(declined.n)return 0;const s=await paymentState(c,m.member_id,month,monthlyBillAmount(month,m.monthly_fee,m.joining_date));return Math.round(s.remainingAmount*100)/100;}
 async function wpMembers(phone){const [rows]=await pool.execute("SELECT * FROM members WHERE membership_status IN ('Active','Expired') AND REPLACE(REPLACE(REPLACE(mobile_number,'+',''),' ',''),'-','') IN (?,?)",[phone,phone.slice(-10)]);return rows;}
@@ -3282,7 +3324,7 @@ async function refundNotify(options){
     return await sendWhatsAppNotification(options);
   }catch(e){return {success:false,status:'Failed',error:e.message};}
 }
-function refundVoucherUrl(voucher){const expires=String(Math.floor(Date.now()/1000)+30*86400),sig=crypto.createHmac('sha256',FILE_URL_SECRET).update(`refund|${voucher}|${expires}`).digest('hex');const base=PUBLIC_BASE_URL&&!/github\.io/i.test(PUBLIC_BASE_URL)?PUBLIC_BASE_URL:'https://s9lghpnkdn.c39.airoapp.ai';return `${base}/refund-voucher?voucher=${encodeURIComponent(voucher)}&expires=${expires}&sig=${sig}`;}
+function refundVoucherUrl(voucher){const expires=String(Math.floor(Date.now()/1000)+30*86400),sig=crypto.createHmac('sha256',LINK_SIGNING_SECRET).update(`refund|${voucher}|${expires}`).digest('hex');const base=PUBLIC_BASE_URL&&!/github\.io/i.test(PUBLIC_BASE_URL)?PUBLIC_BASE_URL:'https://s9lghpnkdn.c39.airoapp.ai';return `${base}/refund-voucher?voucher=${encodeURIComponent(voucher)}&expires=${expires}&sig=${sig}`;}
 async function refundVoucherGet(voucher){await subEnsure();const [[r]]=await pool.execute('SELECT v.*,t.seat_number AS ledger_seat FROM deposit_refund_vouchers v LEFT JOIN deposit_transactions t ON t.voucher_number=v.voucher_number WHERE v.voucher_number=?',[voucher]);if(r)return r;const [[fee]]=await pool.execute('SELECT * FROM fee_refunds WHERE voucher_number=?',[voucher]);if(!fee)throw new Error('Stored refund voucher not found');return fee;}
 
 async function settlementData(c,id){
@@ -3298,12 +3340,12 @@ async function settlementPlan(data){await subEnsure();const id=cleanText(data.me
 async function feeRefundRecord(data){await subEnsure();const id=cleanText(data.memberId,100),date=parseDate(data.transactionDate),mode=cleanText(data.paymentMode,20),receiver=cleanText(data.receiverName,200),upi=cleanText(data.receiverUpi,160),sender=cleanText(data.senderUpi,160),reference=cleanText(data.referenceNumber,160),remarks=cleanText(data.remarks,1500);if(!date||date>dateKeyInZone()||!['UPI','Cash'].includes(mode)||!receiver||!remarks||data.paidConfirmed!==true)throw new Error('Complete refund details and confirm actual payment');if(mode==='UPI'&&(!/^[^\s@]+@[^\s@]+$/.test(upi)||!/^[^\s@]+@[^\s@]+$/.test(sender)||!reference))throw new Error('Sender and receiver UPI IDs and transaction reference required');const c=await pool.getConnection();let voucher,m,details;try{await c.beginTransaction();[[m]]=await c.execute('SELECT * FROM members WHERE member_id=? FOR UPDATE',[id]);if(!m||!['Left','Terminated'].includes(m.membership_status))throw new Error('Close subscription before refund');const x=await settlementData(c,id),amount=refundAmount(data.amount,Math.min(x.feeAvailable,x.feePending));if(amount<=0)throw new Error('No approved fee refund balance');if(mode==='UPI'){const [[dup]]=await c.execute('SELECT COUNT(*) n FROM deposit_refund_vouchers WHERE upi_reference=?',[reference.toUpperCase()]);if(dup.n)throw new Error('UPI refund reference already used');}voucher='MFR-'+m.branch_id+'-'+cleanText(data.requestId,36);if(!/^[a-f0-9-]{36}$/i.test(String(data.requestId||'')))throw new Error('Missing refund request identifier');if(mode==='UPI')await c.execute('INSERT INTO refund_used_references(reference_key,voucher_number) VALUES (?,?)',[reference.toUpperCase(),voucher]);details={kind:'fee',voucher,memberId:id,student:m.student_name,branch:m.branch_name,seat:m.seat_number,date,mode,receiver,upi:mode==='UPI'?upi:'',senderUpi:mode==='UPI'?sender:'',reference:mode==='UPI'?reference:voucher,originalFee:x.feeCollected,previouslyRefunded:x.feeRefunded,amount,balanceBefore:x.feeAvailable,balanceAfter:x.feeAvailable-amount,remarks};await c.execute('INSERT INTO fee_refunds(voucher_number,member_id,branch_id,refund_date,amount,mode,upi_reference,details) VALUES (?,?,?,?,?,?,?,?)',[voucher,id,m.branch_id,date,amount,mode,mode==='UPI'?reference.toUpperCase():null,JSON.stringify(details)]);await c.execute("INSERT INTO audit_logs(log_id,date_and_time,branch_id,action,module,record_id,description,user) VALUES (?,UTC_TIMESTAMP(),?,'Processed','Membership Fee Refund',?,?,'Staff')",[createBusinessId('LOG',m.branch_id),m.branch_id,voucher,`Membership fee refund ₹${details.amount} for ${id}`]);await c.commit();}catch(e){await c.rollback();throw e}finally{c.release();}return {success:true,voucherNumber:voucher,delivery:await refundNotify({phone:m.mobile_number,name:m.student_name,eventKey:'deposit_closed',message:`Membership fee refund of ₹${wpMoney(details.amount)} recorded. Voucher: ${refundVoucherUrl(voucher)}`,reference:voucher})};}
 async function settlementList(branch){await subEnsure();const [members]=await pool.execute("SELECT member_id FROM members WHERE branch_id=? AND membership_status IN ('Left','Terminated')",[branch]);const rows=[];for(const m of members)rows.push(await settlementData(pool,m.member_id));const [fees]=await pool.execute('SELECT voucher_number,details FROM fee_refunds WHERE branch_id=? ORDER BY refund_date DESC',[branch]);const depositVouchers=[];for(const m of members){const [ds]=await pool.execute('SELECT details FROM deposit_refund_vouchers WHERE member_id=? ORDER BY created_at DESC',[m.member_id]);depositVouchers.push(...ds.map(r=>typeof r.details==='string'?JSON.parse(r.details):r.details));}return {success:true,rows,fees:fees.map(r=>typeof r.details==='string'?JSON.parse(r.details):r.details),depositVouchers};}
 
-// v1.16.0: paid daily visits; one request per phone/branch/day, no monthly seat reservation.
+// v1.16.1: paid daily visits; one request per phone/branch/day, no monthly seat reservation.
 function dwIncomeSource(){return `SELECT p.branch_id COLLATE utf8mb4_unicode_ci branchId,b.branch_name COLLATE utf8mb4_unicode_ci branchName,p.payment_date paymentDate,p.visit_date visitDate,p.receipt_number COLLATE utf8mb4_unicode_ci receiptNumber,p.application_id COLLATE utf8mb4_unicode_ci applicationId,COALESCE(d.student_name COLLATE utf8mb4_unicode_ci,p.display_name COLLATE utf8mb4_unicode_ci) studentName,d.seat_number seatNumber,p.mode COLLATE utf8mb4_unicode_ci paymentMode,75 dailyFee,IF(p.status='Completed',1,0) approvedVisit FROM wa_daily_payments p LEFT JOIN branches b ON b.branch_id COLLATE utf8mb4_unicode_ci=p.branch_id LEFT JOIN daily_walk_ins d ON d.daily_application_id COLLATE utf8mb4_unicode_ci=p.application_id WHERE p.receipt_number IS NOT NULL UNION ALL SELECT d.branch_id COLLATE utf8mb4_unicode_ci,d.branch_name COLLATE utf8mb4_unicode_ci,d.visit_date,d.visit_date,d.daily_application_id COLLATE utf8mb4_unicode_ci,d.daily_application_id COLLATE utf8mb4_unicode_ci,d.student_name COLLATE utf8mb4_unicode_ci,d.seat_number,NULL,d.daily_fee,1 FROM daily_walk_ins d WHERE d.status='Approved' AND NOT EXISTS(SELECT 1 FROM wa_daily_payments p WHERE p.application_id=d.daily_application_id COLLATE utf8mb4_unicode_ci)`;}
 const DAILY_FORM_LINK='https://prasath09.github.io/studyhall/daily';
-function dwToken(r){return crypto.createHmac('sha256',FILE_URL_SECRET).update('daily-form|'+r.request_id+'|'+r.phone).digest('hex');}
+function dwToken(r){return crypto.createHmac('sha256',LINK_SIGNING_SECRET).update('daily-form|'+r.request_id+'|'+r.phone).digest('hex');}
 function dwLink(r){return DAILY_FORM_LINK+'?branchId='+encodeURIComponent(r.branch_id)+'#daily='+encodeURIComponent(r.request_id)+'.'+dwToken(r);}
-function dwReceipt(r){const exp=String(Math.floor(Date.now()/1000)+30*86400);const sig=crypto.createHmac('sha256',FILE_URL_SECRET).update('daily-receipt|'+r.request_id+'|'+exp).digest('hex');return `${PUBLIC_BASE_URL&&!/github\.io/i.test(PUBLIC_BASE_URL)?PUBLIC_BASE_URL:'https://s9lghpnkdn.c39.airoapp.ai'}/daily-receipt?id=${encodeURIComponent(r.request_id)}&expires=${exp}&sig=${sig}`;}
+function dwReceipt(r){const exp=String(Math.floor(Date.now()/1000)+30*86400);const sig=crypto.createHmac('sha256',LINK_SIGNING_SECRET).update('daily-receipt|'+r.request_id+'|'+exp).digest('hex');return `${PUBLIC_BASE_URL&&!/github\.io/i.test(PUBLIC_BASE_URL)?PUBLIC_BASE_URL:'https://s9lghpnkdn.c39.airoapp.ai'}/daily-receipt?id=${encodeURIComponent(r.request_id)}&expires=${exp}&sig=${sig}`;}
 async function dwSendForm(r){const result=await refundNotify({phone:r.phone,name:r.display_name,eventKey:'daily_payment_verified',message:`Your daily walk-in payment of ₹75 has been verified. Complete registration: ${dwLink(r)} . No additional payment required. Receipt: ${dwReceipt(r)}`,reference:r.request_id});await pool.execute('UPDATE wa_daily_payments SET delivery_status=? WHERE request_id=?',[result.status||'Unknown',r.request_id]);return result;}
 async function dwStart(phone,name,branch){await ensureAdmissionTables();const day=dateKeyInZone();const id=createBusinessId('WDP',branch.branchId);await pool.execute("INSERT IGNORE INTO wa_daily_payments(request_id,phone,display_name,branch_id,visit_date,status) VALUES (?,?,?,?,?,'Offered')",[id,phone,name,branch.branchId,day]);const [[r]]=await pool.execute('SELECT * FROM wa_daily_payments WHERE phone=? AND branch_id=? AND visit_date=?',[phone,branch.branchId,day]);if(r.status==='Approved')return dwSendForm(r);if(['UPI Review','Cash Review','Submitted','Completed','Rejected after payment'].includes(r.status))return sendWhatsAppSessionMessage(phone,name,'daily_existing','Your daily request is '+r.status+'. Please contact the branch if you need assistance. Do not pay again.');const text=`${branch.branchName}\nDaily walk-in fee ₹75. No deposit. Select payment mode to receive WhatsApp payment and registration updates. Reply STOP to opt out.`;return sendWhatsAppSessionMessage(phone,name,'daily_offer',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'DW:UPI:'+r.request_id,title:'Pay by UPI'}},{type:'reply',reply:{id:'DW:CASH:'+r.request_id,title:'Pay by Cash'}}]}});}
 async function dwInbound(phone,name,message,interactiveId){if(interactiveId.startsWith('DW:')){const [,mode,id]=interactiveId.split(':');const [[r]]=await pool.execute('SELECT * FROM wa_daily_payments WHERE request_id=? AND phone=?',[id,phone]);if(!r||dateValueKey(r.visit_date)!==dateKeyInZone()||!['UPI','CASH'].includes(mode)||!['Offered','Awaiting UPI','Rejected'].includes(r.status)){await sendWhatsAppSessionMessage(phone,name,'daily_stale','This daily payment option is no longer active. Do not pay again. Contact the branch.');return true;}const [[contact]]=await pool.execute('SELECT consent_status FROM whatsapp_contacts WHERE phone_e164=?',[phone]);if(contact?.consent_status==='Opted Out'){await sendWhatsAppSessionMessage(phone,name,'daily_optout','You have opted out. Contact the branch for payment assistance.');return true;}await saveWhatsAppConsent(phone,name,r.branch_id,'Daily walk-in payment option requested');const [u]=await pool.execute("UPDATE wa_daily_payments SET mode=?,status=?,mime=NULL,encrypted_file=NULL,reason=NULL WHERE request_id=? AND status IN ('Offered','Awaiting UPI','Rejected')",[mode==='UPI'?'UPI':'Cash',mode==='UPI'?'Awaiting UPI':'Cash Review',id]);if(!u.affectedRows){await sendWhatsAppSessionMessage(phone,name,'daily_stale','Request already updated. Please do not pay again.');return true;}await saveWhatsAppSession(phone,name,r.branch_id,mode==='UPI'?'DW:'+id:'Idle');await sendWhatsAppSessionMessage(phone,name,'daily_mode',mode==='UPI'?`Pay ₹75 to UPI ${ADMISSION_UPI}. Upload your payment screenshot here. Do not pay twice.`:'Cash request received for ₹75. Kindly wait for accounts admin approval. Your form will be sent after verification.');return true;}if(!message.mediaId)return false;const [[s]]=await pool.execute('SELECT conversation_state FROM whatsapp_sessions WHERE phone_e164=? AND expires_at>UTC_TIMESTAMP()',[phone]);if(!s?.conversation_state?.startsWith('DW:'))return false;const id=s.conversation_state.slice(3);try{const file=await admissionMedia(message.mediaId);const [u]=await pool.execute("UPDATE wa_daily_payments SET status='UPI Review',mime=?,encrypted_file=? WHERE request_id=? AND phone=? AND status='Awaiting UPI'",[file.mime,file.encrypted,id,phone]);if(!u.affectedRows)throw new Error('No pending daily payment');await saveWhatsAppSession(phone,name,null,'Idle');await sendWhatsAppSessionMessage(phone,name,'daily_proof_received','Payment screenshot received. Accounts will verify the actual bank credit. Please do not pay again.');}catch(e){await sendWhatsAppSessionMessage(phone,name,'daily_proof_error','Unable to accept screenshot. Send a clear image or PDF under 5 MB or contact the branch.');}return true;}
@@ -3432,15 +3474,15 @@ app.get('/', (_req, res) => {
 app.get('/api/health', asyncRoute(async (_req, res) => {
   await pool.query('SELECT 1');
   await ensureAdmissionTables();
-  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.16.0', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: false, keylessTestMode: true });
+  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.16.1', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
 }));
 
 
-app.get('/refund-voucher',asyncRoute(async(req,res)=>{const v=cleanText(req.query.voucher,160),e=String(req.query.expires||''),sig=String(req.query.sig||'');const expected=crypto.createHmac('sha256',FILE_URL_SECRET).update(`refund|${v}|${e}`).digest('hex');if(!/^\d{10}$/.test(e)||Number(e)<Date.now()/1000||! /^[a-f0-9]{64}$/.test(sig)||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))return res.sendStatus(403);const r=await refundVoucherGet(v),d=typeof r.details==='string'?JSON.parse(r.details):r.details;const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const rows=[['Voucher',v],['Branch',d.branch],['Student',d.student],['Seat',d.seat??r.ledger_seat??'Not recorded'],['Member ID',d.memberId],['Date',d.date],['Mode',d.mode],['Receiver',d.receiver],['Reference',d.reference],['Sender UPI',d.senderUpi||'-'],['Receiver UPI',d.upi||'-'],['Balance before refund','₹'+wpMoney(d.balanceBefore)],['Refund paid','₹'+wpMoney(d.amount)],['Amount in words',amountInWords(d.amount)],[d.kind==='fee'?'Membership fee retained':'Remaining balance','₹'+wpMoney(d.balanceAfter)],['Remarks',d.remarks]];res.set('Cache-Control','no-store');res.set('Referrer-Policy','no-referrer');res.type('html').send(`<!doctype html><meta charset="utf-8"><title>${d.kind==='fee'?'Membership fee refund voucher':'Deposit refund voucher'}</title><style>body{font:16px Arial;max-width:650px;margin:30px auto;padding:20px}td{padding:10px;border-bottom:1px solid #ddd}@media print{button{display:none}}</style><h1>Wayforward Study Centre</h1><h2>${d.kind==='fee'?'Membership fee refund voucher':d.mode==='Cash'?'Cash refund voucher':'Deposit refund voucher'}</h2><table>${rows.map(([k,x])=>`<tr><td>${esc(k)}</td><td>${esc(x)}</td></tr>`).join('')}</table><p>Receiver signature __________________</p><p>Authorized signature __________________</p><button onclick="window.print()">Print / Save as PDF</button>`);}));
-app.get('/daily-receipt',asyncRoute(async(req,res)=>{const id=String(req.query.id||''),exp=String(req.query.expires||''),sig=String(req.query.sig||'');const expected=crypto.createHmac('sha256',FILE_URL_SECRET).update('daily-receipt|'+id+'|'+exp).digest('hex');if(!/^\d{10}$/.test(exp)||Number(exp)<Date.now()/1000||! /^[a-f0-9]{64}$/.test(sig)||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))return res.sendStatus(403);const [[r]]=await pool.execute('SELECT * FROM wa_daily_payments WHERE request_id=? AND receipt_number IS NOT NULL',[id]);if(!r)return res.sendStatus(404);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const rows=[['Receipt',r.receipt_number],['Branch',r.branch_id],['Visit date',dateValueKey(r.visit_date)],['Payment date',dateValueKey(r.payment_date)],['Customer',r.display_name],['Mode',r.mode],['Reference',r.reference_number],['Daily walk-in fee','₹75'],['Deposit','₹0'],['Total received','₹75']];res.set('Cache-Control','no-store');res.set('Referrer-Policy','no-referrer');res.type('html').send(`<!doctype html><meta charset="utf-8"><title>Daily walk-in receipt</title><style>body{font:16px Arial;max-width:640px;margin:30px auto;padding:16px}td{padding:10px;border-bottom:1px solid #ddd}@media print{button{display:none}}</style><h1>Wayforward Study Centre</h1><h2>Daily Walk-in Payment Receipt</h2><table>${rows.map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table><button onclick="window.print()">Print / Save as PDF</button>`);}));
+app.get('/refund-voucher',asyncRoute(async(req,res)=>{const v=cleanText(req.query.voucher,160),e=String(req.query.expires||''),sig=String(req.query.sig||'');const expected=crypto.createHmac('sha256',LINK_SIGNING_SECRET).update(`refund|${v}|${e}`).digest('hex');if(!/^\d{10}$/.test(e)||Number(e)<Date.now()/1000||! /^[a-f0-9]{64}$/.test(sig)||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))return res.sendStatus(403);const r=await refundVoucherGet(v),d=typeof r.details==='string'?JSON.parse(r.details):r.details;const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const rows=[['Voucher',v],['Branch',d.branch],['Student',d.student],['Seat',d.seat??r.ledger_seat??'Not recorded'],['Member ID',d.memberId],['Date',d.date],['Mode',d.mode],['Receiver',d.receiver],['Reference',d.reference],['Sender UPI',d.senderUpi||'-'],['Receiver UPI',d.upi||'-'],['Balance before refund','₹'+wpMoney(d.balanceBefore)],['Refund paid','₹'+wpMoney(d.amount)],['Amount in words',amountInWords(d.amount)],[d.kind==='fee'?'Membership fee retained':'Remaining balance','₹'+wpMoney(d.balanceAfter)],['Remarks',d.remarks]];res.set('Cache-Control','no-store');res.set('Referrer-Policy','no-referrer');res.type('html').send(`<!doctype html><meta charset="utf-8"><title>${d.kind==='fee'?'Membership fee refund voucher':'Deposit refund voucher'}</title><style>body{font:16px Arial;max-width:650px;margin:30px auto;padding:20px}td{padding:10px;border-bottom:1px solid #ddd}@media print{button{display:none}}</style><h1>Wayforward Study Centre</h1><h2>${d.kind==='fee'?'Membership fee refund voucher':d.mode==='Cash'?'Cash refund voucher':'Deposit refund voucher'}</h2><table>${rows.map(([k,x])=>`<tr><td>${esc(k)}</td><td>${esc(x)}</td></tr>`).join('')}</table><p>Receiver signature __________________</p><p>Authorized signature __________________</p><button onclick="window.print()">Print / Save as PDF</button>`);}));
+app.get('/daily-receipt',asyncRoute(async(req,res)=>{const id=String(req.query.id||''),exp=String(req.query.expires||''),sig=String(req.query.sig||'');const expected=crypto.createHmac('sha256',LINK_SIGNING_SECRET).update('daily-receipt|'+id+'|'+exp).digest('hex');if(!/^\d{10}$/.test(exp)||Number(exp)<Date.now()/1000||! /^[a-f0-9]{64}$/.test(sig)||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))return res.sendStatus(403);const [[r]]=await pool.execute('SELECT * FROM wa_daily_payments WHERE request_id=? AND receipt_number IS NOT NULL',[id]);if(!r)return res.sendStatus(404);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const rows=[['Receipt',r.receipt_number],['Branch',r.branch_id],['Visit date',dateValueKey(r.visit_date)],['Payment date',dateValueKey(r.payment_date)],['Customer',r.display_name],['Mode',r.mode],['Reference',r.reference_number],['Daily walk-in fee','₹75'],['Deposit','₹0'],['Total received','₹75']];res.set('Cache-Control','no-store');res.set('Referrer-Policy','no-referrer');res.type('html').send(`<!doctype html><meta charset="utf-8"><title>Daily walk-in receipt</title><style>body{font:16px Arial;max-width:640px;margin:30px auto;padding:16px}td{padding:10px;border-bottom:1px solid #ddd}@media print{button{display:none}}</style><h1>Wayforward Study Centre</h1><h2>Daily Walk-in Payment Receipt</h2><table>${rows.map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table><button onclick="window.print()">Print / Save as PDF</button>`);}));
 app.get('/wa-receipt',asyncRoute(async(req,res)=>{
  const receipt=cleanText(req.query.receipt,160),expires=String(req.query.expires||''),sig=String(req.query.sig||'');
- const expected=crypto.createHmac('sha256',FILE_URL_SECRET).update(`wa-receipt|${receipt}|${expires}`).digest('hex');
+ const expected=crypto.createHmac('sha256',LINK_SIGNING_SECRET).update(`wa-receipt|${receipt}|${expires}`).digest('hex');
  if(!/^\d{10}$/.test(expires)||Number(expires)<Date.now()/1000||! /^[a-f0-9]{64}$/.test(sig)||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))return res.sendStatus(403);
  const {receipt:r}=await getReceiptDetails(receipt);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const rows=[['Receipt number',r.receiptNumber],['Date',r.paymentDate],['Branch',r.branchName],['Student',r.studentName],['Student ID',r.memberId],['Seat',r.seatNumber],['Payment type',r.paymentType],['Period',`${r.periodFrom||''} – ${r.periodTo||''}`],['Fee','₹'+wpMoney(r.membershipFee)],['Deposit','₹'+wpMoney(r.depositAmount)],['Other','₹'+wpMoney(r.otherAmount)],['Total received','₹'+wpMoney(r.totalAmount)],['Mode',r.paymentMode],['Reference',r.referenceNumber]];
@@ -3457,6 +3499,7 @@ app.get('/api/files/:fileId', asyncRoute(async (req, res) => {
   const filePath = path.join(UPLOAD_DIR, fileId);
   try {
     await fs.access(filePath);
+    res.set('Cache-Control','no-store');res.set('Referrer-Policy','no-referrer');res.set('X-Content-Type-Options','nosniff');
     return res.sendFile(filePath);
   } catch (_) {
     return res.status(404).json({ success: false, message: 'File was not found.' });
@@ -3464,17 +3507,25 @@ app.get('/api/files/:fileId', asyncRoute(async (req, res) => {
 }));
 
 // RPC endpoint used by the converted GitHub frontend.
+let publicRpcWindow=0,publicRpcCount=0;
+function allowPublicRpc(){const t=Date.now();if(t-publicRpcWindow>=60000){publicRpcWindow=t;publicRpcCount=0;}return ++publicRpcCount<=120;}
 app.post('/api/rpc', asyncRoute(async (req, res) => {
   res.set('Cache-Control','no-store');
   const method = cleanText(req.body && req.body.method, 100);
   const args = Array.isArray(req.body && req.body.args) ? req.body.args : [];
+  // Every new or unlisted method is private by default. Old payment keys do not bypass this gate.
+  req.staffAuthenticated=staffAuth.verify(req);
+  if(!req.staffAuthenticated&&!isPublicRpc(method))return res.status(401).json({success:false,message:'Admin login required'});
+  if(!req.staffAuthenticated&&!allowPublicRpc())return res.status(429).json({success:false,message:'Too many public requests. Please retry shortly.'});
+
   if(!Object.prototype.hasOwnProperty.call(rpcHandlers,method))return res.status(501).json({success:false,message:'Unknown operation'});
   const handler = rpcHandlers[method];
   if (!handler) {
     return res.status(501).json({ success: false, code: 'METHOD_NOT_MIGRATED',
       message: `The ${method || 'requested'} operation is not yet migrated to the Node.js backend.` });
   }
-  return res.json(await handler(args, req));
+  const result=await handler(args, req);
+  return res.json(req.staffAuthenticated?refreshStoredUploadLinks(result):result);
 }));
 
 app.use((error, _req, res, _next) => {
@@ -3485,13 +3536,16 @@ app.use((error, _req, res, _next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Studyhall Node API v1.16.0 listening on port ${PORT}`);
-  waLog('INSTANCE_STARTED',{instance:WA_INSTANCE,startedAt:WA_STARTED,diagnosticsEnabled:WA_DIAG_KEY.length>=32});
+  console.log(`Studyhall Node API v1.16.1 listening on port ${PORT}`);
+  waLog('INSTANCE_STARTED',{instance:WA_INSTANCE,startedAt:WA_STARTED,diagnosticsEnabled:true});
   waStartupChecks().catch(error=>waLog('STARTUP_CHECK_FAILED',{error:waError(error)}));
+  if(backgroundJobs){
   ensureWhatsAppTables().then(()=>admissionTick()).catch(e=>console.error('Admission initialization:',e.message));
   const timer=setInterval(()=>admissionTick().catch(e=>waLog('ADMISSION_SCHEDULER_FAILED',{error:waError(e)})),60000);timer.unref();
   subEnsure().then(subTick).catch(e=>console.error(e.message));const subTimer=setInterval(subTick,60000);subTimer.unref();
   wpTick();const payTimer=setInterval(wpTick,60000);payTimer.unref();
+  }else{console.log('Studyhall background jobs paused for migration testing');}
+
 });
 
 process.on('SIGTERM', async () => {

@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+!.env.example
+private_uploads/
+private_backups/
+private_state/
+data/
+*.log
