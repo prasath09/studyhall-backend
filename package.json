@@ -1,6 +1,6 @@
 {
   "name": "wayforward-studyhall-api",
-  "version": "1.16.1",
+  "version": "1.16.2",
   "private": true,
   "description": "Wayforward Study Centre API with accounting exports and WhatsApp Cloud API integration",
   "main": "server.js",

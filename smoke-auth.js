@@ -11,7 +11,7 @@ async function run(){
  async function rpc(method,token){return get('/api/rpc',{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify({method,args:[]})});}
  let token;
  try{
-  let r=await get('/api/health');assert.equal(r.status,200);let j=await r.json();assert.equal(j.version,'1.16.1');assert.equal(j.database,'connected');assert.equal(j.staffAuthRequired,true);assert.equal(j.keylessTestMode,false);console.log('PASS: v1.16.1 health and database');
+  let r=await get('/api/health');assert.equal(r.status,200);let j=await r.json();assert.equal(j.version,'1.16.2');assert.equal(j.database,'connected');assert.equal(j.staffAuthRequired,true);assert.equal(j.keylessTestMode,false);console.log('PASS: v1.16.2 health and database');
   r=await get('/api/rpc',{method:'OPTIONS',headers:{Origin:origin,'Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'content-type,authorization'}});assert.equal(r.status,204);assert.equal(r.headers.get('access-control-allow-origin'),origin);assert.match(r.headers.get('access-control-allow-headers')||'',/authorization/i);console.log('PASS: internal CORS preflight');
   r=await rpc('getDashboardInitialData');assert.equal(r.status,401);console.log('PASS: anonymous dashboard blocked');
   r=await rpc('getRegistrationFormData');assert.equal(r.status,200);j=await r.json();assert.equal(j.success,true);console.log('PASS: public registration branch data');

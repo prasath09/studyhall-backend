@@ -36,7 +36,7 @@ const BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || './private_backups');
 // Authenticated staging build: keep a private persistent file-signing/encryption secret.
 const stagingMode = String(process.env.WHATSAPP_MODE || 'test').trim().toLowerCase();
 if (stagingMode !== 'test') {
-  throw new Error('v1.16.1 staging requires WHATSAPP_MODE=test.');
+  throw new Error('v1.16.2 staging requires WHATSAPP_MODE=test.');
 }
 process.env.WHATSAPP_MODE = stagingMode;
 console.log('Studyhall staging mode: test (recipient allowlist enforced)');
@@ -111,7 +111,7 @@ const waPaths = ['/api/whatsapp/webhook','/webhook'];
 app.use((req,res,next)=>{
   if(waPaths.includes(req.path)) {
     const requestId=crypto.randomUUID();
-    res.set('X-Studyhall-Version','1.16.1');
+    res.set('X-Studyhall-Version','1.16.2');
     res.set('X-Studyhall-Instance',WA_INSTANCE);
     res.set('X-Studyhall-Request',requestId);
     res.set('Cache-Control','no-store');
@@ -148,7 +148,7 @@ app.post('/api/auth/logout',(req,res)=>{res.set('Cache-Control','no-store');staf
 app.get('/api/whatsapp/diagnostics',(req,res)=>{
   res.set('Cache-Control','no-store');
   if(!staffAuth.verify(req))return res.status(401).json({success:false,message:'Admin login required'});
-  return res.json({version:'1.16.1',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
+  return res.json({version:'1.16.2',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
 });
 
 app.use((_req, res, next) => {
@@ -2453,11 +2453,25 @@ async function ensureWhatsAppTables() {
         display_name VARCHAR(200) NULL,
         branch_id VARCHAR(160) NULL,
         inquiry_text TEXT NOT NULL,
+        course VARCHAR(24) NULL,
         inquiry_status VARCHAR(30) NOT NULL DEFAULT 'New',
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (id), UNIQUE KEY uq_whatsapp_inquiry_id (inquiry_id),
         KEY idx_whatsapp_inquiry_branch_status (branch_id, inquiry_status),
         KEY idx_whatsapp_inquiry_phone (phone_e164, created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      const [courseColumns] = await pool.query("SHOW COLUMNS FROM whatsapp_inquiries LIKE 'course'");
+      if (!courseColumns.length) {
+        try { await pool.query('ALTER TABLE whatsapp_inquiries ADD COLUMN course VARCHAR(24) NULL AFTER inquiry_text'); }
+        catch (error) { if (error.code !== 'ER_DUP_FIELDNAME') throw error; }
+      }
+      await pool.query(`CREATE TABLE IF NOT EXISTS whatsapp_visitor_profiles (
+        phone_e164 VARCHAR(24) NOT NULL PRIMARY KEY,
+        course VARCHAR(24) NULL,
+        manual_chat TINYINT(1) NOT NULL DEFAULT 0,
+        chat_started_at DATETIME NULL,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        KEY idx_wa_manual_chat (manual_chat,chat_started_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
     })().catch(error => { whatsappSchemaPromise = null; throw error; });
   }
@@ -2639,6 +2653,92 @@ async function sendWhatsAppSessionMessage(phoneValue, name, eventKey, text, inte
   } finally { clearTimeout(timeout); }
 }
 
+// v1.16.2: prospective student profile and staff-controlled manual chat.
+const WA_COURSES = ['CA','UPSC','TNPSC','BANKING','RRB','UG NEET','PG NEET','SS NEET'];
+const WA_GREETINGS = ['HI','HELLO','HEY','START','MENU','GOOD MORNING','GOOD AFTERNOON','GOOD EVENING'];
+const WA_CHAT_ROW = { id:'WF:CHAT', title:'Chat with Admin', description:'Send your query to our team' };
+
+async function waVisitorProfile(phone) {
+  const [[profile]] = await pool.execute('SELECT course,manual_chat,chat_started_at FROM whatsapp_visitor_profiles WHERE phone_e164=?',[phone]);
+  return profile || {};
+}
+async function waSendCourseMenu(phone,name) {
+  await saveWhatsAppSession(phone,name,null,'Choosing Course');
+  const text='Hi Aspirant! 👋\nWelcome to Wayforward Study Centre.\nWe would like to know the course you are currently pursuing or preparing for. Kindly select your course.';
+  return sendWhatsAppSessionMessage(phone,name,'visitor_course_menu',text,{
+    type:'list',body:{text},action:{button:'Select course',sections:[{title:'Courses',rows:WA_COURSES.map(course=>({id:'WF:COURSE:'+course,title:course}))},{title:'Need assistance?',rows:[WA_CHAT_ROW]}]}
+  });
+}
+async function waStartVisitor(phone,name) {
+  const profile=await waVisitorProfile(phone);
+  // Do not ask any previously registered student, including former members, to identify their course again.
+  if (!profile.course) {
+    const [members]=await pool.execute("SELECT member_id FROM members WHERE REPLACE(REPLACE(REPLACE(mobile_number,'+',''),' ',''),'-','') IN (?,?) LIMIT 1",[phone,phone.slice(-10)]);
+    if (!members.length) return waSendCourseMenu(phone,name);
+  }
+  await saveWhatsAppSession(phone,name,null,'Choosing Branch');
+  return sendWhatsAppBranchMenu(phone,name);
+}
+async function waChooseCourse(phone,name,course) {
+  const [[session]]=await pool.execute('SELECT conversation_state FROM whatsapp_sessions WHERE phone_e164=? AND expires_at>UTC_TIMESTAMP()',[phone]);
+  if (session?.conversation_state!=='Choosing Course'||!WA_COURSES.includes(course)) {
+    return sendWhatsAppSessionMessage(phone,name,'visitor_course_expired','Please reply HI and select a current course option.');
+  }
+  await pool.execute('INSERT INTO whatsapp_visitor_profiles (phone_e164,course) VALUES (?,?) ON DUPLICATE KEY UPDATE course=VALUES(course)',[phone,course]);
+  await saveWhatsAppSession(phone,name,null,'Choosing Branch');
+  return sendWhatsAppBranchMenu(phone,name);
+}
+async function waBeginManualChat(phone,name) {
+  // Separate persistent mode: ordinary text and media must never be interpreted as payment or seat commands.
+  await pool.execute('INSERT INTO whatsapp_visitor_profiles (phone_e164,manual_chat,chat_started_at) VALUES (?,1,UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE chat_started_at=IF(manual_chat=0,UTC_TIMESTAMP(),chat_started_at),manual_chat=1',[phone]);
+  return sendWhatsAppSessionMessage(phone,name,'manual_chat_started','Thank you for contacting Wayforward Study Centre. Kindly drop your message or query here and wait for our admin to respond. Our team will get back to you shortly.');
+}
+async function waRecordEnquiry(phone,name,branchId,text,msgId) {
+  const profile=await waVisitorProfile(phone);
+  // Deterministic provider-event key protects against duplicate webhook deliveries, even concurrent ones.
+  const inquiryId=msgId?'WQI-'+crypto.createHash('sha256').update(phone+'|'+msgId).digest('hex'):createBusinessId('WQI',branchId||'WF');
+  await pool.execute(`INSERT INTO whatsapp_inquiries (inquiry_id,phone_e164,display_name,branch_id,inquiry_text,course,inquiry_status,created_at)
+    VALUES (?,?,?,?,?,?,'New',UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE inquiry_id=inquiry_id`,[inquiryId,phone,name,branchId,text,profile.course||null]);
+  return inquiryId;
+}
+async function waManualChatHistory(phoneValue) {
+  await ensureWhatsAppTables();
+  const phone=whatsappPhoneE164(phoneValue);
+  if(!phone)throw new Error('Invalid WhatsApp number');
+  const [rows]=await pool.execute(`SELECT provider_message_id AS messageId,direction,message_text AS text,message_status AS status,event_key AS eventKey,created_at AS createdAt,
+    CASE WHEN direction='Inbound' AND event_key='manual_chat_inbound' AND JSON_VALID(provider_response) THEN JSON_UNQUOTE(JSON_EXTRACT(provider_response,'$.mediaId')) ELSE NULL END AS mediaId
+    FROM whatsapp_message_logs WHERE phone_e164=? ORDER BY id DESC LIMIT 100`,[phone]);
+  return {success:true,phone,profile:await waVisitorProfile(phone),messages:rows.reverse().map(row=>({...row,createdAt:formatDateTimeForWeb(row.createdAt),hasMedia:!!row.mediaId&&row.mediaId!=='null',mediaId:undefined}))};
+}
+async function waManualChatReply(data) {
+  await ensureWhatsAppTables();
+  const phone=whatsappPhoneE164(data?.phone),text=cleanText(data?.text,4000);
+  if(!phone||!text)throw new Error('Enter a valid contact and message.');
+  if(Number((await waVisitorProfile(phone)).manual_chat)!==1)throw new Error('Manual chat has ended.');
+  const [[contact]]=await pool.execute('SELECT display_name,consent_status,TIMESTAMPDIFF(SECOND,last_inbound_at,UTC_TIMESTAMP()) AS age FROM whatsapp_contacts WHERE phone_e164=?',[phone]);
+  if(!contact||contact.age==null||Number(contact.age)<0||Number(contact.age)>=23*3600+55*60)throw new Error('The WhatsApp service window has expired. Wait for the student to message again.');
+  const result=await sendWhatsAppSessionMessage(phone,contact.display_name,'manual_chat_reply',text);
+  if(!result.success)throw new Error(result.error||result.status||'Message was not accepted by Meta');
+  return result;
+}
+async function waEndManualChat(phoneValue) {
+  await ensureWhatsAppTables();
+  const phone=whatsappPhoneE164(phoneValue);if(!phone)throw new Error('Invalid WhatsApp number');
+  await pool.execute('UPDATE whatsapp_visitor_profiles SET manual_chat=0 WHERE phone_e164=?',[phone]);
+  // Keep any underlying payment/admission state intact. Next message resumes existing routing.
+  return {success:true};
+}
+async function waManualChatMedia(data) {
+  await ensureWhatsAppTables();
+  const phone=whatsappPhoneE164(data?.phone),messageId=cleanText(data?.messageId,255);
+  if(!phone||!messageId)throw new Error('Invalid message');
+  const [[row]]=await pool.execute("SELECT provider_response FROM whatsapp_message_logs WHERE phone_e164=? AND provider_message_id=? AND direction='Inbound' AND event_key='manual_chat_inbound'",[phone,messageId]);
+  let mediaId;try{mediaId=JSON.parse(row?.provider_response||'{}').mediaId;}catch(_){}
+  if(!mediaId)throw new Error('No attachment on this message');
+  const file=await admissionMedia(mediaId);
+  return {success:true,mime:file.mime,base64:admissionFileDecrypt(file.encrypted).toString('base64')};
+}
+
 const WHATSAPP_LOCATION_MENU = [
   { key: 'uraiyur', label: 'Trichy - Uraiyur', match: /uraiyur/i },
   { key: 'thillai', label: 'Trichy - Thillainagar', match: /thillai/i },
@@ -2654,12 +2754,11 @@ async function sendWhatsAppBranchMenu(phone, name) {
     return branch ? { id: `WF:BRANCH:${branch.branchId}`, title: location.label,
       description: `${branch.city || location.label} · Monthly ₹${Number(branch.monthlyFee).toLocaleString('en-IN')} · Deposit ₹${Number(branch.refundableDeposit).toLocaleString('en-IN')}` } : null;
   }).filter(Boolean);
-  if (!rows.length) return sendWhatsAppSessionMessage(phone, name, 'walkin_branch_menu',
-    'Welcome to Wayforward Study Centre. Our branch list is being updated. Please contact the centre for assistance.');
+  rows.push(WA_CHAT_ROW);
   return sendWhatsAppSessionMessage(phone, name, 'walkin_branch_menu',
-    'Welcome to Wayforward Study Centre. Please select the branch you want to visit.', {
-      type: 'list', body: { text: 'Choose your study centre branch:' },
-      action: { button: 'Select branch', sections: [{ title: 'Available branches', rows }] }
+    'Welcome to Wayforward Study Centre. Please select your branch or chat with our admin.', {
+      type: 'list', body: { text: 'Choose your study centre branch or chat with our admin:' },
+      action: { button: 'Branch / Chat', sections: [{ title: 'Available options', rows }] }
     });
 }
 
@@ -2727,7 +2826,7 @@ async function sendWhatsAppMonthlySeats(phone, name, branch) {
   });
 }
 
-async function handleWhatsAppWalkInAction(phone, name, actionKey) {
+async function handleWhatsAppWalkInAction(phone, name, actionKey, msgId) {
   const [sessions] = await pool.execute(`SELECT branch_id AS branchId,conversation_state AS conversationState
     FROM whatsapp_sessions WHERE phone_e164=? AND expires_at>UTC_TIMESTAMP() LIMIT 1`, [phone]);
   const session = sessions[0];
@@ -2754,8 +2853,10 @@ async function handleWhatsAppWalkInAction(phone, name, actionKey) {
   const branch = await getBranch(pool, session.branchId);
   if (!branch || branch.status !== 'Active') return sendWhatsAppSessionMessage(phone, name, 'walkin_branch_unavailable', 'That branch is not currently available. Type Hi to choose another branch.');
   if (actionKey === 'enquiry') {
-    await saveWhatsAppSession(phone, name, branch.branchId, 'Awaiting Enquiry');
-    return sendWhatsAppSessionMessage(phone, name, 'walkin_enquiry_prompt', `Please type your enquiry for ${branch.branchName}. Our team will review it and contact you.`);
+    if(session.conversationState!=='Branch Selected')return sendWhatsAppSessionMessage(phone,name,'walkin_choice_expired','This option is no longer active. Reply HI to start again.');
+    await waRecordEnquiry(phone,name,branch.branchId,'Just Enquiry',msgId);
+    await saveWhatsAppSession(phone,name,branch.branchId,'Idle');
+    return sendWhatsAppSessionMessage(phone,name,'walkin_enquiry_received','Thank you for your interest in Wayforward Study Centre. Our team will contact you shortly regarding your enquiry.');
   }
   if (actionKey === 'monthly') return admissionSeatPrompt(phone, name, branch);
   if (choice === 'register') {
@@ -2812,8 +2913,11 @@ async function getWhatsAppCenterData() {
   await ensureWhatsAppTables();
   const [[counts]] = await pool.query(`SELECT COUNT(*) AS totalContacts,SUM(consent_status='Opted In') AS optedIn,SUM(consent_status='Opted Out') AS optedOut FROM whatsapp_contacts`);
   const [rows] = await pool.query(`SELECT provider_message_id AS providerMessageId,direction,phone_e164 AS phone,display_name AS displayName,event_key AS eventKey,message_text AS messageText,message_status AS status,created_at AS createdAt FROM whatsapp_message_logs ORDER BY id DESC LIMIT 100`);
-  const [inquiries] = await pool.query(`SELECT inquiry_id AS inquiryId,phone_e164 AS phone,display_name AS displayName,branch_id AS branchId,inquiry_text AS inquiryText,inquiry_status AS status,created_at AS createdAt FROM whatsapp_inquiries ORDER BY id DESC LIMIT 100`);
-  return { success: true, configured: Boolean(WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_VERIFY_TOKEN && WHATSAPP_APP_SECRET && WHATSAPP_TEMPLATE_SERVICE_UPDATE),
+  const [inquiries] = await pool.query(`SELECT inquiry_id AS inquiryId,phone_e164 AS phone,display_name AS displayName,branch_id AS branchId,inquiry_text AS inquiryText,course,inquiry_status AS status,created_at AS createdAt FROM whatsapp_inquiries ORDER BY id DESC LIMIT 100`);
+  const [manualChats]=await pool.query(`SELECT p.phone_e164 AS phone,p.course,p.chat_started_at AS startedAt,c.display_name AS displayName,c.last_inbound_at AS lastInboundAt
+    FROM whatsapp_visitor_profiles p LEFT JOIN whatsapp_contacts c ON c.phone_e164 COLLATE utf8mb4_unicode_ci=p.phone_e164 COLLATE utf8mb4_unicode_ci
+    WHERE p.manual_chat=1 ORDER BY c.last_inbound_at DESC LIMIT 200`);
+  return { success: true, manualChats:manualChats.map(row=>({...row,startedAt:formatDateTimeForWeb(row.startedAt),lastInboundAt:formatDateTimeForWeb(row.lastInboundAt)})), configured: Boolean(WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_VERIFY_TOKEN && WHATSAPP_APP_SECRET && WHATSAPP_TEMPLATE_SERVICE_UPDATE),
     config: { accessToken: Boolean(WHATSAPP_ACCESS_TOKEN), phoneNumberId: WHATSAPP_PHONE_NUMBER_ID, businessAccountId: WHATSAPP_BUSINESS_ACCOUNT_ID, verifyToken: Boolean(WHATSAPP_VERIFY_TOKEN), appSecret: Boolean(WHATSAPP_APP_SECRET), template: WHATSAPP_TEMPLATE_SERVICE_UPDATE || '', graphVersion: WHATSAPP_GRAPH_VERSION },
     contacts: { total: Number(counts?.totalContacts || 0), optedIn: Number(counts?.optedIn || 0), optedOut: Number(counts?.optedOut || 0) },
     logs: rows.map(row => ({ ...row, createdAt: formatDateTimeForWeb(row.createdAt) })),
@@ -2834,18 +2938,21 @@ async function handleWhatsAppInboundMessage(message) {
     if (seen.length) {waLog('INCOMING_DUPLICATE',{messageId:msgId});return;}
   }
   await pool.execute(`INSERT INTO whatsapp_contacts (phone_e164,display_name,consent_status,last_inbound_at,created_at,updated_at) VALUES (?,?, 'Not Opted In',UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE display_name=IF(VALUES(display_name)='',display_name,VALUES(display_name)),last_inbound_at=UTC_TIMESTAMP(),updated_at=UTC_TIMESTAMP()`, [phone, name]);
-  await logWhatsAppMessage({ phone, displayName: name, eventKey: 'inbound', messageText: incoming, providerMessageId: msgId, direction: 'Inbound', status: 'Received' });
+  const visitor=await waVisitorProfile(phone);
+  const manual=Number(visitor.manual_chat)===1;
+  await logWhatsAppMessage({ phone, displayName: name, eventKey: manual?'manual_chat_inbound':'inbound', messageText: incoming || (message.mediaId?'[Attachment]':message.messageType?'['+cleanText(message.messageType,40)+']':''), providerMessageId: msgId, direction: 'Inbound', status: 'Received',providerResponse:manual&&message.mediaId?{mediaId:message.mediaId}:null });
   const normalized = incoming.trim().toUpperCase().replace(/[.!?]+$/g, '');
-  if (['STOP','UNSUBSCRIBE','CANCEL','END','QUIT'].includes(normalized)) {
+  if ((manual?['STOP','UNSUBSCRIBE']:['STOP','UNSUBSCRIBE','CANCEL','END','QUIT']).includes(normalized)) {
     await pool.execute(`UPDATE whatsapp_contacts SET consent_status='Opted Out',opted_out_at=UTC_TIMESTAMP(),consent_source='WhatsApp STOP reply',updated_at=UTC_TIMESTAMP() WHERE phone_e164=?`, [phone]);
+    if(manual)await waEndManualChat(phone);
     await saveWhatsAppSession(phone,name,null,'Idle');
     return sendWhatsAppSessionMessage(phone,name,'opt_out_ack','Your WhatsApp reminders have been stopped. Reply HI if you need assistance.');
   }
+  if(manual)return; // no bot replies or payment routing while a staff chat is open
+  if(interactiveId==='WF:CHAT'||normalized==='CHAT')return waBeginManualChat(phone,name);
+  if(interactiveId.startsWith('WF:COURSE:'))return waChooseCourse(phone,name,interactiveId.slice('WF:COURSE:'.length));
   try{await ensureAdmissionTables();if(await dwInbound(phone,name,message,interactiveId))return;if(await subInbound(phone,name,normalized))return;if(await a151Inbound(phone,name,message,normalized,interactiveId))return;if(await wpAdmissionInbound(phone,name,message,normalized,interactiveId))return;if(await wpInbound(phone,name,message,normalized,interactiveId))return;}catch(e){waLog('PAYMENT_INBOUND_FAILED',{error:waError(e)});if(interactiveId.startsWith('WP')||!['HI','HELLO','HEY','START','MENU','GOOD MORNING','GOOD AFTERNOON','GOOD EVENING'].includes(normalized))throw e;}
-  if (['HI','HELLO','HEY','START','MENU','GOOD MORNING','GOOD AFTERNOON','GOOD EVENING'].includes(normalized)) {
-    await saveWhatsAppSession(phone, name, null, 'Choosing Branch');
-    return sendWhatsAppBranchMenu(phone, name);
-  }
+  if (WA_GREETINGS.includes(normalized)) return waStartVisitor(phone,name);
   await ensureAdmissionTables();
   if (await admissionDocInbound(phone,name,message,normalized)) return;
   if (message.mediaId) {
@@ -2856,7 +2963,7 @@ async function handleWhatsAppInboundMessage(message) {
     return sendWhatsAppWalkInChoices(phone, name, interactiveId.slice('WF:BRANCH:'.length));
   }
   if (interactiveId.startsWith('WF:ACTION:')) {
-    return handleWhatsAppWalkInAction(phone, name, interactiveId.slice('WF:ACTION:'.length));
+    return handleWhatsAppWalkInAction(phone, name, interactiveId.slice('WF:ACTION:'.length),msgId);
   }
 
   const [sessions] = await pool.execute(`SELECT branch_id AS branchId,conversation_state AS conversationState
@@ -2873,9 +2980,7 @@ async function handleWhatsAppInboundMessage(message) {
     return admissionSubmitPreference(phone,name,branch,'Partial Payment',amount);
   }
   if (session?.conversationState === 'Awaiting Enquiry' && incoming) {
-    const inquiryId = createBusinessId('WQI', session.branchId || 'WF');
-    await pool.execute(`INSERT INTO whatsapp_inquiries (inquiry_id,phone_e164,display_name,branch_id,inquiry_text,inquiry_status,created_at)
-      VALUES (?,?,?,?,?,'New',UTC_TIMESTAMP())`, [inquiryId, phone, name, session.branchId, incoming]);
+    const inquiryId = await waRecordEnquiry(phone,name,session.branchId,incoming,msgId);
     await saveWhatsAppSession(phone, name, session.branchId, 'Idle');
     return sendWhatsAppSessionMessage(phone, name, 'walkin_enquiry_received',
       `Thank you. Your enquiry (${inquiryId}) has been sent to our ${session.branchId ? 'branch team' : 'team'}. We will contact you shortly.`);
@@ -2896,8 +3001,7 @@ async function handleWhatsAppInboundMessage(message) {
     }
     return;
   }
-  await saveWhatsAppSession(phone, name, null, 'Choosing Branch');
-  return sendWhatsAppBranchMenu(phone, name);
+  return waStartVisitor(phone,name);
 }
 
 async function processWhatsAppWebhook(payload) {
@@ -2906,10 +3010,10 @@ async function processWhatsAppWebhook(payload) {
     if(value.metadata?.phone_number_id && String(value.metadata.phone_number_id)!==WHATSAPP_PHONE_NUMBER_ID){waLog('WEBHOOK_PHONE_MISMATCH',{received:value.metadata.phone_number_id,expected:WHATSAPP_PHONE_NUMBER_ID});continue;}
     const contacts = new Map((value.contacts || []).map(item => [item.wa_id, item.profile?.name || '']));
     for (const message of value.messages || []) {
-      const text = message.text?.body || message.button?.text || message.interactive?.button_reply?.title || message.interactive?.list_reply?.title || '';
+      const text = message.text?.body || message.button?.text || message.interactive?.button_reply?.title || message.interactive?.list_reply?.title || message.image?.caption || message.document?.caption || '';
       const interactiveId = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || message.button?.payload || '';
       waLog('INCOMING_EVENT',{from:message.from,messageId:message.id,type:message.type});
-      await handleWhatsAppInboundMessage({ from: message.from, id: message.id, text, interactiveId, name: contacts.get(message.from), mediaId: message.image?.id || message.document?.id || null });
+      await handleWhatsAppInboundMessage({ from: message.from, id: message.id, text, interactiveId, name: contacts.get(message.from), messageType:message.type, mediaId: message.image?.id || message.document?.id || null });
     }
     for (const status of value.statuses || []) if (status.id) {
       const state = status.status === 'failed' ? 'Failed' : status.status === 'read' ? 'Read' : status.status === 'delivered' ? 'Delivered' : status.status === 'sent' ? 'Sent' : 'Updated';
@@ -3260,8 +3364,8 @@ async function wpInbound(phone,name,message,normalized,interactiveId){
  if(interactiveId.startsWith('WP:')){if(contact?.consent_status!=='Opted In'){await sendWhatsAppSessionMessage(phone,name,'payment_consent','Please contact the branch to enable WhatsApp service updates.');return true;}const [,mode,id]=interactiveId.split(':');if(['UPI','CASH'].includes(mode))await wpChoose(phone,name,id,mode==='UPI'?'UPI':'Cash');return true;}
  if(message.mediaId){const [[s]]=await pool.execute('SELECT conversation_state FROM whatsapp_sessions WHERE phone_e164=? AND expires_at>UTC_TIMESTAMP()',[phone]);if(!s?.conversation_state?.startsWith('WP:'))return false;if(contact?.consent_status!=='Opted In')return true;const id=s.conversation_state.slice(3);try{const file=await admissionMedia(message.mediaId);const [updated]=await pool.execute("UPDATE wa_member_payments SET status='UPI Review',mime=?,encrypted_file=?,message_id=? WHERE id=? AND phone=? AND status='Awaiting UPI'",[file.mime,file.encrypted,message.id,id,phone]);if(!updated.affectedRows)throw new Error('No payment awaiting screenshot');await saveWhatsAppSession(phone,name,null,'Idle');await sendWhatsAppSessionMessage(phone,name,'member_payment_received','Payment screenshot received. Our accounts team will verify the actual bank credit. Please do not pay again.');}catch(e){waLog('PAYMENT_UPLOAD_FAILED',{error:waError(e)});await sendWhatsAppSessionMessage(phone,name,'member_payment_upload_error','Unable to accept screenshot. Send a clear image or PDF under 5 MB, or contact the branch.');}return true;}
  const greeting=['HI','HELLO','HEY','START','MENU','GOOD MORNING','GOOD AFTERNOON','GOOD EVENING'].includes(normalized);if(!greeting&&!['PAY','RENEW','BALANCE','DEPOSIT','PAY FEE'].includes(normalized))return false;
- const members=await wpMembers(phone);if(!members.length)return false;if(members.length!==1){await sendWhatsAppSessionMessage(phone,name,'member_multiple','More than one membership uses this number. Contact your branch to select the correct account.');return true;}
- const m=members[0];if(greeting){await saveWhatsAppSession(phone,name,m.branch_id,'Idle');await sendWhatsAppSessionMessage(phone,name,'member_menu',`Welcome back. Student ${m.member_id}; seat ${m.seat_number}. Reply PAY for fee balance, RENEW for renewal, DEPOSIT for deposit balance, PHOTO for photograph, DOCUMENTS for secure ID upload, or LEAVE to declare your intended last date.`);return true;}
+ const members=await wpMembers(phone);if(!members.length)return false;if(members.length!==1){const text='More than one membership uses this number. Contact your branch to select the correct account.';await sendWhatsAppSessionMessage(phone,name,'member_multiple',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'WF:CHAT',title:'Chat with Admin'}}]}});return true;}
+ const m=members[0];if(greeting){await saveWhatsAppSession(phone,name,m.branch_id,'Idle');const text=`Welcome back. Student ${m.member_id}; seat ${m.seat_number}. Reply PAY for fee balance, RENEW for renewal, DEPOSIT for deposit balance, PHOTO for photograph, DOCUMENTS for secure ID upload, or LEAVE to declare your intended last date.`;await sendWhatsAppSessionMessage(phone,name,'member_menu',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'WF:CHAT',title:'Chat with Admin'}}]}});return true;}
  if(contact?.consent_status!=='Opted In'){await sendWhatsAppSessionMessage(phone,name,'payment_consent','Please contact the branch to enable WhatsApp service updates.');return true;}
  const current=dateKeyInZone().slice(0,7),month=normalized==='RENEW'&&dateValueKey(m.expiry_date)>=dateKeyInZone()?wpNextMonth(dateValueKey(m.expiry_date)):current,kind=normalized==='DEPOSIT'?'deposit':'fee';
  const offer=await wpOffer(m,kind,kind==='deposit'?'':month);if(offer)await admissionDispatch(offer.event);let other=0;if(['PAY','BALANCE','PAY FEE'].includes(normalized)){const [pending]=await pool.execute("SELECT * FROM wa_member_payments WHERE member_id=? AND phone=? AND status IN ('Offered','Awaiting UPI') ORDER BY created_at LIMIT 10",[m.member_id,phone]);for(const p of pending){if(p.id===offer?.id)continue;const result=await wpDispatchOffer({reference_id:p.id},{age:0});if(result.success)other++;}}if(!offer&&!other)await sendWhatsAppSessionMessage(phone,name,'member_payment_no_offer','No new payment is due for that item, or a request is already awaiting administrator verification. Contact your branch for details.');return true;
@@ -3403,6 +3507,10 @@ const rpcHandlers = {
   async getDashboardData(args) { return getDashboardData(args[0]); },
   async getReportsData(args) { return getReportsData(args[0], args[1]); },
   async getWhatsAppCenterData() { return getWhatsAppCenterData(); },
+  async waManualChatHistory(args) { return waManualChatHistory(args[0]); },
+  async waManualChatReply(args) { return waManualChatReply(args[0]); },
+  async waEndManualChat(args) { return waEndManualChat(args[0]); },
+  async waManualChatMedia(args) { return waManualChatMedia(args[0]); },
   async sendFeeReminderWhatsApp(args) { return sendFeeReminderWhatsApp(args[0]); },
   async sendQueuedFeeReminderWhatsApp(args) { return sendQueuedFeeReminderWhatsApp(args[0]); },
   async sendRenewalIntentWhatsApp(args) { return sendRenewalIntentWhatsApp(args[0]); },
@@ -3474,7 +3582,7 @@ app.get('/', (_req, res) => {
 app.get('/api/health', asyncRoute(async (_req, res) => {
   await pool.query('SELECT 1');
   await ensureAdmissionTables();
-  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.16.1', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
+  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.16.2', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
 }));
 
 
@@ -3536,7 +3644,7 @@ app.use((error, _req, res, _next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Studyhall Node API v1.16.1 listening on port ${PORT}`);
+  console.log(`Studyhall Node API v1.16.2 listening on port ${PORT}`);
   waLog('INSTANCE_STARTED',{instance:WA_INSTANCE,startedAt:WA_STARTED,diagnosticsEnabled:true});
   waStartupChecks().catch(error=>waLog('STARTUP_CHECK_FAILED',{error:waError(error)}));
   if(backgroundJobs){

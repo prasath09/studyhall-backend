@@ -425,6 +425,7 @@ CREATE TABLE IF NOT EXISTS `whatsapp_inquiries` (
   `display_name` VARCHAR(200) NULL,
   `branch_id` VARCHAR(160) NULL,
   `inquiry_text` TEXT NOT NULL,
+  `course` VARCHAR(24) NULL,
   `inquiry_status` VARCHAR(30) NOT NULL DEFAULT 'New',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
@@ -468,3 +469,13 @@ CREATE TABLE IF NOT EXISTS deposit_refund_vouchers (voucher_number VARCHAR(160) 
 CREATE TABLE IF NOT EXISTS deposit_refund_proofs (voucher_number VARCHAR(160) PRIMARY KEY,mime VARCHAR(100) NOT NULL,encrypted_file MEDIUMTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS wa_daily_payments (request_id VARCHAR(160) PRIMARY KEY,phone VARCHAR(30) NOT NULL,display_name VARCHAR(200),branch_id VARCHAR(160) NOT NULL,visit_date DATE NOT NULL,status VARCHAR(40) NOT NULL,mode VARCHAR(20),mime VARCHAR(100),encrypted_file MEDIUMTEXT,reason TEXT,payment_date DATE,reference_number VARCHAR(160),receipt_number VARCHAR(160) UNIQUE,delivery_status VARCHAR(200),application_id VARCHAR(160) UNIQUE,UNIQUE KEY uq_daily_phone_branch_date(phone,branch_id,visit_date)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- v1.16.2: prospective student courses and persistent manual chat
+CREATE TABLE IF NOT EXISTS whatsapp_visitor_profiles (
+  phone_e164 VARCHAR(24) NOT NULL PRIMARY KEY,
+  course VARCHAR(24) NULL,
+  manual_chat TINYINT(1) NOT NULL DEFAULT 0,
+  chat_started_at DATETIME NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  KEY idx_wa_manual_chat (manual_chat,chat_started_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
