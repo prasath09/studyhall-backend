@@ -1,3 +1,7 @@
+# v1.16.3 — Existing Student WhatsApp Services
+
+See [DEPLOYMENT-v1.16.3.md](DEPLOYMENT-v1.16.3.md) for the current release, upgrade instructions and acceptance checklist. Previous release notes follow.
+
 # Wayforward Studyhall v1.16.1
 
 **Current instructions:** See [DEPLOYMENT-v1.16.1.md](DEPLOYMENT-v1.16.1.md). The release uses authenticated staff sessions; older instructions below describe previous versions and must not be used for current authentication settings.

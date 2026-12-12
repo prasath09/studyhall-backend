@@ -479,3 +479,23 @@ CREATE TABLE IF NOT EXISTS whatsapp_visitor_profiles (
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   KEY idx_wa_manual_chat (manual_chat,chat_started_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+-- v1.16.3 Student Requests (additive; existing data retained)
+CREATE TABLE IF NOT EXISTS wa_student_requests (
+ request_id VARCHAR(100) NOT NULL PRIMARY KEY, member_id VARCHAR(160) NOT NULL,
+ phone VARCHAR(24) NOT NULL, branch_id VARCHAR(160) NOT NULL, source_seat SMALLINT UNSIGNED NULL,
+ kind VARCHAR(24) NOT NULL, category VARCHAR(80) NULL, description TEXT NOT NULL,
+ target_branch_id VARCHAR(160) NULL, target_seat SMALLINT UNSIGNED NULL,
+ status VARCHAR(24) NOT NULL DEFAULT 'Pending', staff_note TEXT NULL,
+ mime VARCHAR(80) NULL, encrypted_file MEDIUMTEXT NULL,
+ created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_at DATETIME NULL,
+ KEY idx_student_req_branch_status(branch_id,status,created_at), KEY idx_student_req_member(member_id,kind,status)
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS wa_waiting_list (id VARCHAR(64) PRIMARY KEY,phone VARCHAR(24) NOT NULL,display_name VARCHAR(200),branch_id VARCHAR(160) NOT NULL,course VARCHAR(24),status VARCHAR(20) NOT NULL DEFAULT 'Waiting',created_at DATETIME DEFAULT CURRENT_TIMESTAMP,updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uq_wait_phone_branch(phone,branch_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- v1.17.0-rc.2: admin workspace (lazy initialization on first use)
+CREATE TABLE IF NOT EXISTS wa_admin_read (phone VARCHAR(24) PRIMARY KEY,last_read_id BIGINT UNSIGNED NOT NULL DEFAULT 0,closed_through_id BIGINT UNSIGNED NULL,assigned_to VARCHAR(80) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS wa_admin_enquiry_notes (inquiry_id VARCHAR(100) PRIMARY KEY,note VARCHAR(2000) NOT NULL DEFAULT '',followup_date DATE NULL,updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS wa_admin_quick_replies (id VARCHAR(64) PRIMARY KEY,title VARCHAR(80) NOT NULL,body VARCHAR(2000) NOT NULL,updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -22,6 +22,10 @@ const cors = require('cors');
 const mysql = require('mysql2/promise');
 const {createStaffAuth,isPublicRpc}=require('./staff-auth');
 
+let waAdminWorkspaceInstance;
+function waAdminWorkspace(){return waAdminWorkspaceInstance ||= require("./wa-admin-workspace").createWorkspace({pool,normalize:whatsappPhoneE164,allowed:whatsappRecipientAllowed,formatTime:formatDateTimeForWeb,branches:getActiveBranches,day:dateKeyInZone});}
+let waOpsInstance;
+function waOps(){return waOpsInstance ||= require('./wa-operations').createOperations({pool,send:sendWhatsAppSessionMessage,notify:sendWhatsAppSafely,branches:getActiveBranches,seats:getAvailableSeats,profile:waVisitorProfile,session:saveWhatsAppSession,day:dateKeyInZone});}
 const app = express();
 const staffAuth=createStaffAuth({username:process.env.STUDYHALL_ADMIN_USERNAME,password:process.env.STUDYHALL_ADMIN_PASSWORD});
 const backgroundJobs=String(process.env.STUDYHALL_BACKGROUND_JOBS||'false').toLowerCase()==='true';
@@ -36,7 +40,7 @@ const BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || './private_backups');
 // Authenticated staging build: keep a private persistent file-signing/encryption secret.
 const stagingMode = String(process.env.WHATSAPP_MODE || 'test').trim().toLowerCase();
 if (stagingMode !== 'test') {
-  throw new Error('v1.16.2 staging requires WHATSAPP_MODE=test.');
+  throw new Error('v1.16.3 staging requires WHATSAPP_MODE=test.');
 }
 process.env.WHATSAPP_MODE = stagingMode;
 console.log('Studyhall staging mode: test (recipient allowlist enforced)');
@@ -111,7 +115,7 @@ const waPaths = ['/api/whatsapp/webhook','/webhook'];
 app.use((req,res,next)=>{
   if(waPaths.includes(req.path)) {
     const requestId=crypto.randomUUID();
-    res.set('X-Studyhall-Version','1.16.2');
+    res.set('X-Studyhall-Version','1.17.0-rc.2');
     res.set('X-Studyhall-Instance',WA_INSTANCE);
     res.set('X-Studyhall-Request',requestId);
     res.set('Cache-Control','no-store');
@@ -148,7 +152,7 @@ app.post('/api/auth/logout',(req,res)=>{res.set('Cache-Control','no-store');staf
 app.get('/api/whatsapp/diagnostics',(req,res)=>{
   res.set('Cache-Control','no-store');
   if(!staffAuth.verify(req))return res.status(401).json({success:false,message:'Admin login required'});
-  return res.json({version:'1.16.2',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
+  return res.json({version:'1.17.0-rc.2',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
 });
 
 app.use((_req, res, next) => {
@@ -1103,7 +1107,7 @@ async function changeMemberStatus(dataValue) {
   finally { connection.release(); }
 }
 
-async function transferMemberSeat(dataValue) {
+async function transferMemberSeat(dataValue, studentRequestId=null) {
   const data = dataValue || {}, memberId = cleanText(data.memberId, 100), destinationBranchId = cleanText(data.destinationBranchId, 40);
   const destinationSeatNumber = Number(data.destinationSeatNumber), remarks = cleanText(data.remarks, 1500);
   if (!memberId || !destinationBranchId || !Number.isInteger(destinationSeatNumber) || destinationSeatNumber < 1 || !remarks) throw new Error('Select a destination branch and seat and enter a reason.');
@@ -1113,6 +1117,12 @@ async function transferMemberSeat(dataValue) {
     const [rows] = await connection.execute(`SELECT * FROM members WHERE member_id=? FOR UPDATE`, [memberId]);
     const member = rows[0];
     if (!member) throw new Error('Member was not found.');
+    if(studentRequestId){
+      const [[request]]=await connection.execute('SELECT * FROM wa_student_requests WHERE request_id=? FOR UPDATE',[studentRequestId]);
+      if(!request||request.kind!=='Seat Transfer'||!['Pending','In Progress'].includes(request.status)||request.member_id!==memberId||request.phone!==whatsappPhoneE164(member.mobile_number)||String(request.branch_id)!==String(member.branch_id)||Number(request.source_seat)!==Number(member.seat_number)||String(request.target_branch_id)!==destinationBranchId||(request.target_seat!=null&&Number(request.target_seat)!==destinationSeatNumber)||!['Active','Expired'].includes(member.membership_status))throw new Error('Request or current membership changed. Refresh before approval.');
+      const [pendingPayment]=await connection.execute("SELECT id FROM wa_member_payments WHERE member_id=? AND status IN ('Awaiting UPI','UPI Review','Cash Review') LIMIT 1 FOR UPDATE",[memberId]);
+      if(pendingPayment.length)throw new Error('Complete or reconcile the pending payment before transferring this student.');
+    }
     if (['Terminated','Left'].includes(member.membership_status)) throw new Error('A terminated or departed member cannot be transferred.');
     if (!member.seat_number) throw new Error('This member does not have a current seat allocation.');
     if (String(member.branch_id) === destinationBranchId && Number(member.seat_number) === destinationSeatNumber) throw new Error('Choose a different seat.');
@@ -1123,6 +1133,7 @@ async function transferMemberSeat(dataValue) {
     const destinationSeat = seatRows.find(row => String(row.branch_id) === destinationBranchId && Number(row.seat_number) === destinationSeatNumber);
     if (!sourceSeat || String(sourceSeat.member_id || '') !== memberId || String(sourceSeat.status || '').toLowerCase() !== 'occupied') throw new Error('The current seat allocation no longer matches this member. Refresh and try again.');
     if (!destinationSeat || String(destinationSeat.status || '').toLowerCase() !== 'available') throw new Error('The destination seat is no longer available. Refresh the seat list.');
+    if(studentRequestId){const [daily]=await connection.execute("SELECT daily_application_id FROM daily_walk_ins WHERE branch_id=? AND seat_number=? AND visit_date=? AND status='Approved' LIMIT 1 FOR UPDATE",[destinationBranchId,destinationSeatNumber,dateKeyInZone()]);if(daily.length)throw new Error('That seat is assigned to a daily visitor today. Choose another available seat.');}
     const sourceBranchId = member.branch_id, sourceBranchName = member.branch_name, oldSeatNumber = Number(member.seat_number);
     await connection.execute(`UPDATE seats SET status='Available',member_id=NULL,student_name=NULL,mobile_number=NULL,joining_date=NULL,expiry_date=NULL,remarks=? WHERE branch_id=? AND seat_number=?`, [`Transferred to ${destinationBranch.branchName} seat ${destinationSeatNumber}: ${remarks}`, sourceBranchId, oldSeatNumber]);
     await connection.execute(`UPDATE seats SET status='Occupied',member_id=?,student_name=?,mobile_number=?,joining_date=?,expiry_date=?,remarks=? WHERE branch_id=? AND seat_number=?`, [memberId, member.student_name, member.mobile_number, member.joining_date, member.expiry_date, `Transferred from ${sourceBranchName} seat ${oldSeatNumber}: ${remarks}`, destinationBranchId, destinationSeatNumber]);
@@ -1130,10 +1141,14 @@ async function transferMemberSeat(dataValue) {
     await connection.execute(`UPDATE deposits SET branch_id=?,branch_name=?,seat_number=? WHERE member_id=? AND branch_id=?`, [destinationBranchId, destinationBranch.branchName, destinationSeatNumber, memberId, sourceBranchId]);
     await connection.execute(`UPDATE renewal_intents SET branch_id=?,branch_name=?,seat_number=?,last_updated=UTC_TIMESTAMP() WHERE member_id=? AND branch_id=?`, [destinationBranchId, destinationBranch.branchName, destinationSeatNumber, memberId, sourceBranchId]);
     await connection.execute(`INSERT INTO audit_logs (log_id,date_and_time,branch_id,action,module,record_id,description,user) VALUES (?,UTC_TIMESTAMP(),?,'Transferred','Member',?,?, 'Staff')`, [createBusinessId('LOG', sourceBranchId), sourceBranchId, memberId, `${sourceBranchName} seat ${oldSeatNumber} → ${destinationBranch.branchName} seat ${destinationSeatNumber}; ${remarks}`]);
+    if(studentRequestId){
+      await connection.execute("UPDATE wa_member_payments SET branch_id=? WHERE member_id=? AND status='Offered'",[destinationBranchId,memberId]);
+      await connection.execute("UPDATE wa_student_requests SET status='Approved',target_seat=?,staff_note=?,reviewed_at=UTC_TIMESTAMP() WHERE request_id=?",[destinationSeatNumber,remarks,studentRequestId]);
+    }
     await connection.commit();
-    await sendWhatsAppSafely({ phone: member.mobile_number, name: member.student_name, eventKey: 'seat_transfer',
+    const delivery=await (studentRequestId?refundNotify:sendWhatsAppSafely)({ phone: member.mobile_number, name: member.student_name, eventKey: 'seat_transfer',
       message: `Your seat allocation has changed from ${sourceBranchName} seat ${oldSeatNumber} to ${destinationBranch.branchName} seat ${destinationSeatNumber}.`, reference: memberId });
-    return { success: true, oldBranchName: sourceBranchName, oldSeatNumber, newBranchName: destinationBranch.branchName, newSeatNumber: destinationSeatNumber, message: 'Member seat / branch allocation updated. Past receipts remain recorded under the branch where they were collected.' };
+    return { success: true, oldBranchName: sourceBranchName, oldSeatNumber, newBranchName: destinationBranch.branchName, newSeatNumber: destinationSeatNumber, ...(studentRequestId?{delivery}:{}), message: 'Member seat / branch allocation updated. Past receipts remain recorded under the branch where they were collected.' };
   } catch (error) { await connection.rollback(); throw error; }
   finally { connection.release(); }
 }
@@ -2705,7 +2720,7 @@ async function waManualChatHistory(phoneValue) {
   await ensureWhatsAppTables();
   const phone=whatsappPhoneE164(phoneValue);
   if(!phone)throw new Error('Invalid WhatsApp number');
-  const [rows]=await pool.execute(`SELECT provider_message_id AS messageId,direction,message_text AS text,message_status AS status,event_key AS eventKey,created_at AS createdAt,
+  const [rows]=await pool.execute(`SELECT provider_message_id AS messageId,CAST(id AS CHAR) AS logId,direction,message_text AS text,message_status AS status,event_key AS eventKey,created_at AS createdAt,
     CASE WHEN direction='Inbound' AND event_key='manual_chat_inbound' AND JSON_VALID(provider_response) THEN JSON_UNQUOTE(JSON_EXTRACT(provider_response,'$.mediaId')) ELSE NULL END AS mediaId
     FROM whatsapp_message_logs WHERE phone_e164=? ORDER BY id DESC LIMIT 100`,[phone]);
   return {success:true,phone,profile:await waVisitorProfile(phone),messages:rows.reverse().map(row=>({...row,createdAt:formatDateTimeForWeb(row.createdAt),hasMedia:!!row.mediaId&&row.mediaId!=='null',mediaId:undefined}))};
@@ -2797,10 +2812,11 @@ async function sendWhatsAppMonthlySeats(phone, name, branch) {
     { type: 'reply', reply: { id: `WF:ACTION:register:${branch.branchId}`, title: 'Registration' } },
     { type: 'reply', reply: { id: `WF:ACTION:later:${branch.branchId}`, title: 'Next Time' } }
   ] : [
+    { type: 'reply', reply: { id: `WF:WAIT:${branch.branchId}`, title: 'Join Waiting List' } },
     { type: 'reply', reply: { id: `WF:ACTION:change:${branch.branchId}`, title: 'Change Branch' } },
     { type: 'reply', reply: { id: `WF:ACTION:later:${branch.branchId}`, title: 'Next Time' } }
   ];
-  const footer = seats.length ? 'Seat availability is subject to admin confirmation. No seat is reserved. Would you like to register?' : 'No seats are currently available. Please choose another branch or visit us next time.';
+  const footer = seats.length ? 'Seat availability is subject to admin confirmation. No seat is reserved. Would you like to register?' : 'No seats are currently available. Join the waiting list, choose another branch, or visit us next time.';
   const text = `${header}\n\n${seats.length ? 'Seat numbers: ' + seats.join(', ') + '\n\n' : ''}${footer}`;
   await saveWhatsAppSession(phone, name, branch.branchId, 'Awaiting Registration Choice');
   // WhatsApp interactive body limit is 1024 characters. For large branches,
@@ -2949,6 +2965,7 @@ async function handleWhatsAppInboundMessage(message) {
     return sendWhatsAppSessionMessage(phone,name,'opt_out_ack','Your WhatsApp reminders have been stopped. Reply HI if you need assistance.');
   }
   if(manual)return; // no bot replies or payment routing while a staff chat is open
+  if(interactiveId.startsWith('WF:WAIT:'))return waOps().join(phone,name,interactiveId.slice(8));
   if(interactiveId==='WF:CHAT'||normalized==='CHAT')return waBeginManualChat(phone,name);
   if(interactiveId.startsWith('WF:COURSE:'))return waChooseCourse(phone,name,interactiveId.slice('WF:COURSE:'.length));
   try{await ensureAdmissionTables();if(await dwInbound(phone,name,message,interactiveId))return;if(await subInbound(phone,name,normalized))return;if(await a151Inbound(phone,name,message,normalized,interactiveId))return;if(await wpAdmissionInbound(phone,name,message,normalized,interactiveId))return;if(await wpInbound(phone,name,message,normalized,interactiveId))return;}catch(e){waLog('PAYMENT_INBOUND_FAILED',{error:waError(e)});if(interactiveId.startsWith('WP')||!['HI','HELLO','HEY','START','MENU','GOOD MORNING','GOOD AFTERNOON','GOOD EVENING'].includes(normalized))throw e;}
@@ -3359,13 +3376,204 @@ async function wpMembers(phone){const [rows]=await pool.execute("SELECT * FROM m
 async function wpOffer(m,kind,month,day=null){await subEnsure();const plan=await subPlan(pool,m);if(plan.declared_end&&dateValueKey(plan.declared_end)<dateKeyInZone())return null;const phone=whatsappPhoneE164(m.mobile_number);if(!phone||!whatsappRecipientAllowed(phone))return null;const [[contact]]=await pool.execute('SELECT consent_status FROM whatsapp_contacts WHERE phone_e164=?',[phone]);if(contact?.consent_status!=='Opted In')return null;const amount=await wpBalance(pool,m,kind,month);if(amount<=0.005)return null;const key=wpHash(`${m.member_id}|${kind}|${month}`),id=crypto.randomUUID();await pool.execute("INSERT IGNORE INTO wa_member_payments(id,active_key,member_id,branch_id,phone,kind,bill_month,requested_amount,status) VALUES (?,?,?,?,?,?,?,?, 'Offered')",[id,key,m.member_id,m.branch_id,phone,kind,month,amount]);const [[r]]=await pool.execute('SELECT * FROM wa_member_payments WHERE active_key=?',[key]);if(!r||r.phone!==phone||!['Offered','Awaiting UPI'].includes(r.status))return null;await pool.execute("UPDATE wa_member_payments SET requested_amount=? WHERE id=? AND status IN ('Offered','Awaiting UPI')",[amount,r.id]);const event=`WP:${r.id}:${day||crypto.randomUUID()}`;const text=`${kind==='deposit'?'Refundable deposit':`Subscription / renewal ${monthLabel(month)}`} reminder. Student ${m.member_id}; seat ${m.seat_number}. Outstanding Rs ${wpMoney(amount)}. Reply PAY to choose UPI or Cash. Reply STOP to opt out.`;await admissionQueue(pool,event,{phone,display_name:m.student_name},'member_payment_offer',text,r.id);return {id:r.id,event};}
 async function wpDispatchOffer(r,contact){const day=String(r.event_id||'').match(/:(\d{4}-\d{2}-\d{2})$/);if(day&&day[1]!==dateKeyInZone())return {success:false,status:'Cancelled: stale reminder'};const [[p]]=await pool.execute('SELECT * FROM wa_member_payments WHERE id=?',[r.reference_id]);if(!p||!['Offered','Awaiting UPI'].includes(p.status))return {success:false,status:'Cancelled: payment in review or closed'};const [[m]]=await pool.execute('SELECT * FROM members WHERE member_id=?',[p.member_id]);if(day&&m&&wpAdmissionDay(m,day[1])){const [[a]]=await pool.execute("SELECT member_id FROM wa_admissions WHERE member_id=? AND status='Completed'",[m.member_id]);if(a)return {success:false,status:'Cancelled: admission day reminder'};}await subEnsure();const plan=m?await subPlan(pool,m):{};if(plan.declared_end&&dateValueKey(plan.declared_end)<dateKeyInZone())return {success:false,status:'Cancelled: declared subscription ended'};const amount=await wpBalance(pool,m,p.kind,p.bill_month);if(!amount||!m||whatsappPhoneE164(m.mobile_number)!==p.phone)return {success:false,status:'Cancelled: balance cleared or member changed'};const text=`${p.kind==='deposit'?'Refundable deposit':`Subscription / renewal ${monthLabel(p.bill_month)}`}\nStudent ${m.member_id}; seat ${m.seat_number}\nOutstanding ₹${wpMoney(amount)}. Select payment mode or reply PAY.`;if(contact.age!=null&&contact.age>=0&&contact.age<23*3600+55*60)return sendWhatsAppSessionMessage(p.phone,m.student_name,'member_payment_offer',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:`WP:UPI:${p.id}`,title:'Pay by UPI'}},{type:'reply',reply:{id:`WP:CASH:${p.id}`,title:'Pay by Cash'}}]}});return sendWhatsAppNotification({phone:p.phone,name:m.student_name,eventKey:'member_payment_offer',message:text.replace(/\n/g,' ')+' Reply PAY to continue.',reference:p.id});}
 async function wpChoose(phone,name,id,mode){const c=await pool.getConnection();let r,amount;try{await c.beginTransaction();[[r]]=await c.execute('SELECT * FROM wa_member_payments WHERE id=? AND phone=? FOR UPDATE',[id,phone]);if(!r||!['Offered','Awaiting UPI'].includes(r.status))throw new Error('This request is no longer open.');const [[m]]=await c.execute('SELECT * FROM members WHERE member_id=? FOR UPDATE',[r.member_id]);if(!m||whatsappPhoneE164(m.mobile_number)!==phone)throw new Error('Member mismatch');amount=await wpBalance(c,m,r.kind,r.bill_month);if(amount<=0.005)throw new Error('No outstanding balance.');await c.execute('UPDATE wa_member_payments SET mode=?,status=?,requested_amount=? WHERE id=?',[mode,mode==='Cash'?'Cash Review':'Awaiting UPI',amount,id]);await c.commit();}catch(e){await c.rollback();return sendWhatsAppSessionMessage(phone,name,'payment_selection_error',e.message);}finally{c.release();}await saveWhatsAppSession(phone,name,r.branch_id,mode==='Cash'?'Idle':`WP:${id}`);return sendWhatsAppSessionMessage(phone,name,'payment_mode_selected',mode==='Cash'?`Cash request for ₹${wpMoney(amount)} recorded. Hand over the actual cash to our branch administrator. You will receive your receipt after approval.`:`Pay ₹${wpMoney(amount)} to UPI ${ADMISSION_UPI}. Send your screenshot or PDF in this chat. Do not pay again if already paid.`);}
+// v1.16.3: student-initiated services. The registered WhatsApp number is the account key;
+// ambiguous memberships are referred to staff. No client-supplied member ID is trusted.
+const MS_MENU = [
+  ['RENEW','Renew Subscription','Pay for your next subscription period'],
+  ['FEE','Fee Due & Payment','Check and pay outstanding fees'],
+  ['END','Enter Last Working Date','Request a subscription end date'],
+  ['TRANSFER','Change Seat / Branch','Request a new seat or branch'],
+  ['HISTORY','Previous Bills','View previous bills and receipts'],
+  ['DEPOSIT','Deposit Status','View deposit and refund details'],
+  ['DETAILS','My Subscription','View membership and validity'],
+  ['COMPLAINT','Raise a Complaint','Report a facility or service issue'],
+  ['CHAT','Chat with Admin','Send your query to our team'],
+  ['PROFILE','Update Profile','Request a profile correction']
+];
+const MS_FORMER_MENU = MS_MENU.filter(([id])=>['HISTORY','DEPOSIT','DETAILS','CHAT'].includes(id)).concat([['NEW','New Admission','Apply for a new membership']]);
+function msFormer(m){return ['Left','Terminated','Ended'].includes(m.membership_status);}
+async function msFormerMembers(phone){const [rows]=await pool.execute("SELECT * FROM members WHERE membership_status IN ('Left','Terminated','Ended') AND REPLACE(REPLACE(REPLACE(mobile_number,'+',''),' ',''),'-','') IN (?,?) LIMIT 2",[phone,phone.slice(-10)]);return rows;}
+const MS_COMPLAINTS = ['AC / Temperature','Wi-Fi / Internet','Lighting / Electrical','Drinking Water','Washroom / Cleaning','Noise Disturbance','Chair / Desk','Other Issues'];
+const MS_REQUEST_SCHEMA = `CREATE TABLE IF NOT EXISTS wa_student_requests (
+ request_id VARCHAR(100) NOT NULL PRIMARY KEY, member_id VARCHAR(160) NOT NULL,
+ phone VARCHAR(24) NOT NULL, branch_id VARCHAR(160) NOT NULL, source_seat SMALLINT UNSIGNED NULL,
+ kind VARCHAR(24) NOT NULL, category VARCHAR(80) NULL, description TEXT NOT NULL,
+ target_branch_id VARCHAR(160) NULL, target_seat SMALLINT UNSIGNED NULL,
+ status VARCHAR(24) NOT NULL DEFAULT 'Pending', staff_note TEXT NULL,
+ mime VARCHAR(80) NULL, encrypted_file MEDIUMTEXT NULL,
+ created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, reviewed_at DATETIME NULL,
+ KEY idx_student_req_branch_status(branch_id,status,created_at), KEY idx_student_req_member(member_id,kind,status)
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
+let msSchemaPromise;
+function msEnsure(){if(!msSchemaPromise)msSchemaPromise=pool.query(MS_REQUEST_SCHEMA).catch(e=>{msSchemaPromise=null;throw e;});return msSchemaPromise;}
+function msRow(id,title,description){return {id:'MS:'+id,title:cleanText(title,24),...(description?{description:cleanText(description,72)}:{})};}
+function msList(phone,name,key,text,button,rows){
+ if(!rows.length||rows.length>10)throw new Error('Invalid student service list');
+ return sendWhatsAppSessionMessage(phone,name,key,text,{type:'list',body:{text},action:{button,sections:[{title:'Select an option',rows}]}});
+}
+function msButtons(phone,name,key,text,choices){return sendWhatsAppSessionMessage(phone,name,key,text,{type:'button',body:{text},action:{buttons:choices.map(([id,title])=>({type:'reply',reply:{id:'MS:'+id,title}}))}});}
+async function msSession(phone){const [[s]]=await pool.execute('SELECT branch_id,conversation_state FROM whatsapp_sessions WHERE phone_e164=? AND expires_at>UTC_TIMESTAMP()',[phone]);return s||{};}
+function msMemberName(m){return cleanText(m.student_name,80)||'Student';}
+async function msSummary(m){await subEnsure();const p=await subPlan(pool,m);const end=dateValueKey(p.declared_end),expiry=dateValueKey(m.expiry_date),requested=dateValueKey(p.requested_end);return `Hi, ${msMemberName(m)}! 👋\nBranch: ${cleanText(m.branch_name||m.branch_id,100)}\nSeat: ${m.seat_number||'Not allocated'}\nCourse: ${cleanText(m.course_exam,80)||'Not recorded'}\nValid until: ${expiry||'Not recorded'}\nStatus: ${subDisplay(m.membership_status,expiry,end,dateKeyInZone(),await subLead())}${end?'\nDeclared last date: '+end:''}${requested?'\nRequested last date: '+requested+' (pending review)':''}`;}
+async function msMenu(phone,name,m){
+ // A greeting must not discard an already-open UPI proof upload session.
+ const s=await msSession(phone);
+ if(!String(s.conversation_state||'').startsWith('WP:'))await saveWhatsAppSession(phone,name,m.branch_id,'MS:MENU');
+ const text=await msSummary(m)+'\n\nHow can we assist you today?'+(String(s.conversation_state||'').startsWith('WP:')?' You can also send your pending payment screenshot here.':'');
+ return msList(phone,name,'member_menu',text,'Student Services',(msFormer(m)?MS_FORMER_MENU:MS_MENU).map(([id,title,desc])=>msRow('ACT:'+id,title,desc)));
+}
+async function msNotIdentified(phone,name){const text='We cannot uniquely identify your active membership using this number. Please chat with our admin to verify your account.';return sendWhatsAppSessionMessage(phone,name,'member_identity_required',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'WF:CHAT',title:'Chat with Admin'}}]}});}
+async function msPayment(phone,name,m,kind,contact){
+ const today=dateKeyInZone(),current=today.slice(0,7),expiry=dateValueKey(m.expiry_date),month=kind==='RENEW'&&expiry>=today?wpNextMonth(expiry):current;
+ await subEnsure();const plan=await subPlan(pool,m);const end=dateValueKey(plan.declared_end);
+ if(kind==='RENEW'&&(plan.requested_end||end&&end<month+'-01'))return msButtons(phone,name,'member_renewal_exit','A departure date or request is on record. Please contact admin before renewing your subscription.',[['HOME','Main menu'],['ACT:CHAT','Chat with Admin']]);
+ if(contact?.consent_status!=='Opted In'){
+  await saveWhatsAppSession(phone,name,m.branch_id,'MS:CONSENT:'+kind);
+  return msButtons(phone,name,'member_payment_consent','To continue, please confirm that you agree to receive WhatsApp payment and Study Centre service updates. You can reply STOP at any time.',[['CONSENT:'+kind,'Enable updates'],['HOME','Main menu']]);
+ }
+ const balance=await wpBalance(pool,m,'fee',month);const bounds=monthBounds(month);
+ await saveWhatsAppSession(phone,name,m.branch_id,'MS:MENU');
+ await sendWhatsAppSessionMessage(phone,name,'member_bill_summary',`${kind==='RENEW'?'Subscription renewal':'Fee balance'}\nPeriod: ${bounds.start} to ${bounds.end}\nOutstanding for this month: ₹${wpMoney(balance)}. ${kind==='FEE'?'Any other existing open payment offers will also be shown. ':''}If a previous payment is awaiting verification, do not pay again.`);
+ // Reuse existing offer, UPI screenshot, cash approval, split-payment and receipt pipeline.
+ return wpInbound(phone,name,{text:kind==='RENEW'?'RENEW':'PAY'},kind==='RENEW'?'RENEW':'PAY','');
+}
+function msDateInput(value,today){const raw=String(value||'').trim();const d=/^(\d{2})\/(\d{2})\/(\d{4})$/.exec(raw);const iso=d?`${d[3]}-${d[2]}-${d[1]}`:raw;if(!/^\d{4}-\d{2}-\d{2}$/.test(iso))throw new Error('Enter a date in DD/MM/YYYY format.');return subDate(iso,today);}
+async function msEndPrompt(phone,name,m){if(!m.application_id)return msButtons(phone,name,'member_end_unavailable','Please contact admin to record your leaving date for this membership.',[['HOME','Main menu'],['ACT:CHAT','Chat with Admin']]);await saveWhatsAppSession(phone,name,m.branch_id,'MS:ENDDATE');return sendWhatsAppSessionMessage(phone,name,'member_end_prompt','Kindly enter your intended last working date in DD/MM/YYYY format (for example, 31/12/2026). Reply HI to return to the menu.');}
+async function msEndConfirm(phone,name,m,value){let date;try{date=msDateInput(value,dateKeyInZone());}catch(e){return sendWhatsAppSessionMessage(phone,name,'member_end_invalid','Please enter a valid date on or after today, in DD/MM/YYYY format.');}await saveWhatsAppSession(phone,name,m.branch_id,'MS:END:'+date);const d=await getMemberDepositData(m.member_id);return msButtons(phone,name,'member_end_confirm',`Last working date requested: ${date}\nDeposit currently held: ₹${wpMoney(d.deposit.availableBalance)}\nAdmin must approve this request. Your seat will not be released now. Refund settlement is handled separately.`,[['ENDYES','Confirm'],['ENDCHANGE','Change date'],['HOME','Main menu']]);}
+function msShiftMonth(key,offset){const d=new Date(key+'-01T12:00:00Z');d.setUTCMonth(d.getUTCMonth()+offset);return d.toISOString().slice(0,7);}
+async function msMonthMenu(phone,name,m,page=0){
+ const current=dateKeyInZone().slice(0,7),joining=dateValueKey(m.joining_date).slice(0,7);const start=Number.isSafeInteger(page)&&page>=0&&page<=120?page:0;
+ // Most recent eight months, plus All history and navigation (maximum ten rows).
+ const count=start===0?8:7;const offset=start===0?0:8+(start-1)*7;
+ const keys=Array.from({length:count},(_,i)=>msShiftMonth(current,-offset-i)).filter(k=>!joining||k>=joining);
+ const rows=keys.map(k=>msRow('MONTH:'+k,monthLabel(k)));
+ if(start===0)rows.push(msRow('MONTH:ALL','All Payment History'));
+ else rows.push(msRow('MONTHPAGE:'+(start-1),'Newer months'));
+ if(keys.length===count&&(!joining||msShiftMonth(keys.at(-1),-1)>=joining)&&start<120)rows.push(msRow('MONTHPAGE:'+(start+1),'Older months'));
+ rows.push(...(rows.length<10&&start>0?[msRow('HOME','Main menu')]:[]));
+ if(!rows.length)rows.push(msRow('HOME','Main menu'));
+ await saveWhatsAppSession(phone,name,m.branch_id,'MS:MONTHS:'+start);
+ return msList(phone,name,'member_receipt_months','Select a bill month to view the recorded payments and original receipt links. Reply HI to return to the menu.','Select month',rows);
+}
+async function msHistory(phone,name,m,scope,page=0){
+ if(!['ALL','DEP'].includes(scope)&&!/^\d{4}-(0[1-9]|1[0-2])$/.test(scope))throw new Error('Invalid payment month');
+ if(!Number.isSafeInteger(page)||page<0||page>10000)throw new Error('Invalid history page');
+ let filter='',args=[m.member_id];
+ if(scope==='DEP')filter=' AND deposit>0';
+ else if(scope!=='ALL'){const b=monthBounds(scope);filter=' AND ((monthly_fee>0 AND period_from<=? AND period_to>=?) OR ((period_from IS NULL OR period_to IS NULL) AND payment_date>=? AND payment_date<=?))';args.push(b.end,b.start,b.start,b.end);}
+ args.push(page*5);
+ const [payments]=await pool.execute(`SELECT receipt_number,payment_date,period_from,period_to,total_amount,monthly_fee,deposit FROM payments WHERE member_id=? AND receipt_number IS NOT NULL AND receipt_number<>'' AND LOWER(COALESCE(payment_type,'')) NOT LIKE '%refund%'${filter} ORDER BY payment_date DESC,id DESC LIMIT 6 OFFSET ?`,args);
+ const title=scope==='ALL'?'Payment history':scope==='DEP'?'Deposit receipts':monthLabel(scope);
+ let text=`${title} — page ${page+1}`;
+ if(scope!=='ALL'&&scope!=='DEP'&&scope>=dateValueKey(m.joining_date).slice(0,7)&&scope<=dateKeyInZone().slice(0,7)){
+  const info=await getMemberRenewalData(m.member_id,scope);const outstanding=!msFormer(m)&&scope===dateKeyInZone().slice(0,7)?await wpBalance(pool,m,'fee',scope):0;
+  text+=`\nRecorded fee payments allocated to this period: ₹${wpMoney(info.member.paidAmount)}.${!msFormer(m)&&scope===dateKeyInZone().slice(0,7)?' Current calculated outstanding: ₹'+wpMoney(outstanding)+'.':' For historical fee adjustments or outstanding balances, please contact the branch.'}`;
+ }
+ if(!payments.length)text+='\nNo matching receipts found.';
+ for(const r of payments.slice(0,5))text+=`\n\n${cleanText(r.receipt_number,160)} · ${dateValueKey(r.payment_date)||'Date not recorded'}\nReceived ₹${wpMoney(r.total_amount)}${r.period_from?' · '+dateValueKey(r.period_from)+' to '+dateValueKey(r.period_to):''}\n${wpReceiptUrl(r.receipt_number)}`;
+ text+='\n\nReceipt links are private. Open a link to print or save the original receipt as PDF.';
+ await saveWhatsAppSession(phone,name,m.branch_id,`MS:HIST:${scope}:${page}`);
+ await sendWhatsAppSessionMessage(phone,name,'member_receipt_history',text);
+ const nav=[];if(page>0)nav.push(['HPAGE:'+scope+':'+(page-1),'Previous page']);if(payments.length>5)nav.push(['HPAGE:'+scope+':'+(page+1),'Next page']);nav.push(['HOME','Main menu']);
+ return msButtons(phone,name,'member_receipt_navigation','View more receipts or return to Student Services.',nav);
+}
+async function msDeposit(phone,name,m){
+ const info=await getMemberDepositData(m.member_id),d=info.deposit;
+ await subEnsure();const [refunds]=await pool.execute('SELECT voucher_number FROM deposit_refund_vouchers WHERE member_id=? ORDER BY created_at DESC LIMIT 5',[m.member_id]);
+ let text=`Security deposit\nReceived: ₹${wpMoney(d.originalDeposit)}\nRemaining to collect: ${info.depositRemaining===null?'Confirm with branch':'₹'+wpMoney(info.depositRemaining)}\nRefunded: ₹${wpMoney(d.refundedAmount)}\nAdjustments / forfeitures: ₹${wpMoney(d.adjustedAmount+d.forfeitedAmount)}\nHeld balance: ₹${wpMoney(d.availableBalance)}\nStatus: ${d.depositStatus}`;
+ await saveWhatsAppSession(phone,name,m.branch_id,'MS:DEPOSIT');
+ await sendWhatsAppSessionMessage(phone,name,'member_deposit_status',text);
+ if(refunds.length)await sendWhatsAppSessionMessage(phone,name,'member_deposit_vouchers','Latest refund vouchers:\n'+refunds.map(r=>refundVoucherUrl(r.voucher_number)).join('\n'));
+ const choices=[['MONTH:DEP','Deposit receipts'],['HOME','Main menu']];if(!msFormer(m)&&Number(info.depositRemaining)>0)choices.splice(1,0,['ACT:CHAT','Chat to pay balance']);
+ return msButtons(phone,name,'member_deposit_options','Choose an option. Contact the branch for refund processing or any deposit discrepancy.',choices);
+}
+async function msAvailableSeats(branch){
+ const [seats]=await pool.execute(`SELECT s.seat_number AS seatNumber FROM seats s WHERE s.branch_id=? AND LOWER(COALESCE(s.status,''))='available' AND NOT EXISTS (SELECT 1 FROM daily_walk_ins d WHERE d.branch_id COLLATE utf8mb4_unicode_ci=s.branch_id COLLATE utf8mb4_unicode_ci AND d.seat_number=s.seat_number AND d.visit_date=? AND d.status='Approved') ORDER BY s.seat_number`,[branch,dateKeyInZone()]);
+ return seats.map(r=>Number(r.seatNumber)).filter(n=>Number.isInteger(n)&&n>0&&n<=65535);
+}
+async function msBranchMenu(phone,name,m,page=0){const branches=await getActiveBranches();const rows=branches.slice(page*8,page*8+8).map(b=>msRow('BR:'+b.branchId,b.branchName,b.branchId===m.branch_id?'Current branch — change seat':'Request branch transfer'));if(page>0)rows.push(msRow('BRPAGE:'+(page-1),'Previous branches'));if((page+1)*8<branches.length)rows.push(msRow('BRPAGE:'+(page+1),'More branches'));if(!rows.length)rows.push(msRow('HOME','Main menu'));await saveWhatsAppSession(phone,name,m.branch_id,'MS:BRANCH:'+page);return msList(phone,name,'member_transfer_branch','Select your desired branch. Your current seat stays allocated until admin approves a transfer.','Select branch',rows);}
+async function msSeatMenu(phone,name,m,branchId,page=0){const branch=await getBranch(pool,branchId);if(!branch||branch.status!=='Active')return msBranchMenu(phone,name,m);const seats=await msAvailableSeats(branchId),rows=seats.slice(page*7,page*7+7).map(n=>msRow('SEAT:'+n,'Seat '+n));if(seats.length)rows.push(msRow('SEAT:ANY','Any available seat'));if(page>0)rows.push(msRow('SEATPAGE:'+(page-1),'Previous seats'));if((page+1)*7<seats.length)rows.push(msRow('SEATPAGE:'+(page+1),'More seats'));if(!rows.length)rows.push(msRow('HOME','Main menu'));await saveWhatsAppSession(phone,name,branchId,'MS:SEATS:'+page);return msList(phone,name,'member_transfer_seats',`${cleanText(branch.branchName,120)}\n${seats.length?'Select a preferred available seat. Availability is checked again during admin approval.':'No seats are currently available. Reply HI to choose another service.'}`,'Select seat',rows);}
+async function msTransferConfirm(phone,name,m,branchId,choice){const branch=await getBranch(pool,branchId),seats=await msAvailableSeats(branchId);if(!branch||branch.status!=='Active'||!seats.length||choice!=='ANY'&&!seats.includes(Number(choice)))return msButtons(phone,name,'member_transfer_stale','That seat is no longer available. Please choose again.',[['ACT:TRANSFER','Choose again'],['HOME','Main menu']]);await saveWhatsAppSession(phone,name,branchId,'MS:TC:'+choice);return msButtons(phone,name,'member_transfer_confirm',`Current: ${cleanText(m.branch_name||m.branch_id,100)} / seat ${m.seat_number}\nRequested: ${cleanText(branch.branchName,100)} / ${choice==='ANY'?'Any available seat':'Seat '+choice}\nAdmin will review availability and any fee differences. No seat is reserved or released yet.`,[['TCYES','Confirm request'],['HOME','Main menu']]);}
+async function msCreateRequest(phone,m,message,kind,details={}){
+ await msEnsure();const id='SR-'+(message.id?crypto.createHash('sha256').update(phone+'|'+message.id).digest('hex'):crypto.randomUUID());const c=await pool.getConnection();try{await c.beginTransaction();const [[latest]]=await c.execute('SELECT * FROM members WHERE member_id=? FOR UPDATE',[m.member_id]);if(!latest||!['Active','Expired'].includes(latest.membership_status)||whatsappPhoneE164(latest.mobile_number)!==phone||String(latest.branch_id)!==String(m.branch_id)||Number(latest.seat_number)!==Number(m.seat_number))throw new Error('Membership changed. Reply HI to restart.');
+ const [[duplicate]]=await c.execute('SELECT request_id FROM wa_student_requests WHERE request_id=?',[id]);if(duplicate){await c.commit();return {id:duplicate.request_id,existing:true};}
+ if(kind==='Seat Transfer'){const [[pending]]=await c.execute("SELECT request_id FROM wa_student_requests WHERE member_id=? AND kind='Seat Transfer' AND status IN ('Pending','In Progress') LIMIT 1",[m.member_id]);if(pending){await c.commit();return {id:pending.request_id,existing:true};}}
+ await c.execute(`INSERT INTO wa_student_requests(request_id,member_id,phone,branch_id,source_seat,kind,category,description,target_branch_id,target_seat,mime,encrypted_file,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,[id,m.member_id,phone,m.branch_id,m.seat_number||null,kind,details.category||null,cleanText(details.description,1500),details.branch||null,details.seat??null,details.file?.mime||null,details.file?.encrypted||null]);
+ await c.commit();return {id,existing:false};}catch(e){await c.rollback();throw e;}finally{c.release();}
+}
+async function msRequestAck(phone,name,m,message,kind,details){const r=await msCreateRequest(phone,m,message,kind,details);await saveWhatsAppSession(phone,name,m.branch_id,'MS:MENU');return msButtons(phone,name,'member_request_received',`${r.existing?'A request is already on record.':'Your request has been submitted for admin review.'}\nReference: ${r.id.slice(0,15)}\n${kind==='Seat Transfer'?'Your current allocation remains unchanged until approval.':'Our team will review your request.'}`,[['HOME','Main menu'],['ACT:CHAT','Chat with Admin']]);}
+async function msInbound(phone,name,message,normalized,interactiveId,contact){
+ const action=interactiveId.startsWith('MS:')?interactiveId.slice(3):'';
+ if(interactiveId&&!action)return false;
+ if(!action&&(WA_GREETINGS.includes(normalized)||/^(PAY|RENEW|BALANCE|DEPOSIT|PAY FEE|PHOTO|UPLOAD PHOTO|ID PROOF|DOCUMENTS)$/.test(normalized)))return false;
+ const s=await msSession(phone),state=String(s.conversation_state||'');
+ if(!action&&!state.startsWith('MS:'))return false;
+ // Leave legacy renewal keywords and attachment/document routes untouched outside data-entry steps.
+ const dataEntry=['MS:ENDDATE','MS:PROFILE'].includes(state)||state.startsWith('MS:COMPLAINT:');
+ if(!action&&!dataEntry&&(message.mediaId||!normalized||/^(YES|Y|1|NO|N|NOT INTERESTED|2|CONTINUE|UNDECIDED|LEAVE)$/.test(normalized)))return false;
+ let members=await wpMembers(phone);if(!members.length)members=await msFormerMembers(phone);if(members.length!==1){await msNotIdentified(phone,name);return true;}const m=members[0];
+ const home=()=>msMenu(phone,name,m),stale=()=>msButtons(phone,name,'member_option_expired','This option is no longer active. Reply HI or open the current menu.',[['HOME','Main menu']]);
+ const menuAction=state==='MS:MENU'||state.startsWith('WP:');
+ if(msFormer(m)&&!(/^(HOME|ACT:(CHAT|HISTORY|DEPOSIT|DETAILS|NEW)|MONTH:|MONTHPAGE:|HPAGE:)/.test(action))){await home();return true;}
+ if(action==='HOME'||!action&&!dataEntry)await home();
+ else if(action==='ACT:CHAT'&&(state.startsWith('MS:')||menuAction))await waBeginManualChat(phone,name);
+ else if(action.startsWith('ACT:')&&(menuAction||action==='ACT:TRANSFER'&&state.startsWith('MS:'))){
+  const key=action.slice(4);
+  if(key==='NEW'&&msFormer(m))await waStartVisitor(phone,name);
+  else if(key==='RENEW'||key==='FEE')await msPayment(phone,name,m,key,contact);
+  else if(key==='END')await msEndPrompt(phone,name,m);
+  else if(key==='TRANSFER')await msBranchMenu(phone,name,m);
+  else if(key==='HISTORY')await msMonthMenu(phone,name,m);
+  else if(key==='DEPOSIT')await msDeposit(phone,name,m);
+  else if(key==='DETAILS'){await saveWhatsAppSession(phone,name,m.branch_id,'MS:MENU');await msButtons(phone,name,'member_subscription_details',await msSummary(m)+`\nMonthly fee: ₹${wpMoney(m.monthly_fee)}`,[['HOME','Main menu'],['ACT:CHAT','Chat with Admin']]);}
+  else if(key==='COMPLAINT'){await saveWhatsAppSession(phone,name,m.branch_id,'MS:CATEGORY');await msList(phone,name,'member_complaint_categories','Select the type of complaint.','Select category',MS_COMPLAINTS.map((v,i)=>msRow('CAT:'+i,v)));}
+  else if(key==='PROFILE'){await saveWhatsAppSession(phone,name,m.branch_id,'MS:PROFILE');await sendWhatsAppSessionMessage(phone,name,'member_profile_prompt','Please type the profile detail you want corrected, for example your course or email. Do not send Aadhaar, passwords or banking details. Admin will verify changes before updating your record.');}
+  else await stale();
+ }else if(/^CONSENT:(RENEW|FEE)$/.test(action)&&state==='MS:'+action){await saveWhatsAppConsent(phone,name,m.branch_id,'WhatsApp student services explicit opt-in');await msPayment(phone,name,m,action.split(':')[1],{consent_status:'Opted In'});}
+ else if(!action&&state==='MS:ENDDATE'&&!message.mediaId)await msEndConfirm(phone,name,m,message.text);
+ else if(action==='ENDCHANGE'&&state.startsWith('MS:END:'))await msEndPrompt(phone,name,m);
+ else if(action==='ENDYES'&&/^MS:END:\d{4}-\d{2}-\d{2}$/.test(state)){const date=state.slice(7);await subInbound(phone,name,'LEAVE '+date);await saveWhatsAppSession(phone,name,m.branch_id,'MS:MENU');}
+ else if(/^MONTHPAGE:\d+$/.test(action)&&state.startsWith('MS:MONTHS:'))await msMonthMenu(phone,name,m,Number(action.slice(10)));
+ else if(/^MONTH:(ALL|\d{4}-(0[1-9]|1[0-2]))$/.test(action)&&state.startsWith('MS:MONTHS:'))await msHistory(phone,name,m,action.slice(6));
+ else if(action==='MONTH:DEP'&&state==='MS:DEPOSIT')await msHistory(phone,name,m,'DEP');
+ else if(/^HPAGE:(ALL|DEP|\d{4}-(0[1-9]|1[0-2])):\d+$/.test(action)&&state.startsWith('MS:HIST:')){const [,scope,page]=action.split(':');if(state.split(':')[2]===scope)await msHistory(phone,name,m,scope,Number(page));else await stale();}
+ else if(/^BRPAGE:\d+$/.test(action)&&state.startsWith('MS:BRANCH:'))await msBranchMenu(phone,name,m,Math.min(100,Number(action.slice(7))));
+ else if(action.startsWith('BR:')&&state.startsWith('MS:BRANCH:'))await msSeatMenu(phone,name,m,action.slice(3));
+ else if(/^SEATPAGE:\d+$/.test(action)&&state.startsWith('MS:SEATS:'))await msSeatMenu(phone,name,m,s.branch_id,Math.min(10000,Number(action.slice(9))));
+ else if(/^SEAT:(ANY|\d+)$/.test(action)&&state.startsWith('MS:SEATS:'))await msTransferConfirm(phone,name,m,s.branch_id,action.slice(5));
+ else if(action==='TCYES'&&/^MS:TC:(ANY|\d+)$/.test(state)){const choice=state.slice(6),branch=await getBranch(pool,s.branch_id),seats=await msAvailableSeats(s.branch_id);if(!branch||branch.status!=='Active'||!seats.length||choice!=='ANY'&&!seats.includes(Number(choice)))await msTransferConfirm(phone,name,m,s.branch_id,choice);else await msRequestAck(phone,name,m,message,'Seat Transfer',{branch:s.branch_id,seat:choice==='ANY'?null:Number(choice),description:'Student requested '+(choice==='ANY'?'any available seat':'seat '+choice)+' at '+branch.branchName});}
+ else if(/^CAT:\d+$/.test(action)&&state==='MS:CATEGORY'&&MS_COMPLAINTS[Number(action.slice(4))]){const i=Number(action.slice(4));await saveWhatsAppSession(phone,name,m.branch_id,'MS:COMPLAINT:'+i);await sendWhatsAppSessionMessage(phone,name,'member_complaint_prompt',`Category: ${MS_COMPLAINTS[i]}. Please describe the issue in a message, or send a photo with a caption (optional, maximum 5 MB).`);}
+ else if(!action&&state.startsWith('MS:COMPLAINT:')){const category=MS_COMPLAINTS[Number(state.slice(13))],description=cleanText(message.text,1500);if(!category||!description&&!message.mediaId)await stale();else{let file=null;if(message.mediaId){try{file=await admissionMedia(message.mediaId);if(!file.mime.startsWith('image/'))throw new Error('Image required');}catch(e){await sendWhatsAppSessionMessage(phone,name,'member_complaint_media_error','Please resend a supported photo under 5 MB or type the description without an attachment.');return true;}}await msRequestAck(phone,name,m,message,'Complaint',{category,description:description||'Photo supplied',file});}}
+ else if(!action&&state==='MS:PROFILE'&&cleanText(message.text,1500)&&!message.mediaId)await msRequestAck(phone,name,m,message,'Profile Update',{description:cleanText(message.text,1500)});
+ else await stale();
+ return true;
+}
+async function msAdminList(branch){
+ await msEnsure();await subEnsure();await ensureAdmissionTables();const b=cleanText(branch,160);if(!b)throw new Error('Select a branch');
+ const [rows]=await pool.execute(`SELECT r.request_id,r.member_id,r.phone,r.branch_id,r.source_seat,r.kind,r.category,r.description,r.target_branch_id,r.target_seat,r.status,r.staff_note,r.mime,r.created_at,r.reviewed_at,m.student_name,m.branch_id AS current_branch,m.seat_number AS current_seat,t.branch_name AS target_branch_name FROM wa_student_requests r LEFT JOIN members m ON m.member_id COLLATE utf8mb4_unicode_ci=r.member_id COLLATE utf8mb4_unicode_ci LEFT JOIN branches t ON t.branch_id COLLATE utf8mb4_unicode_ci=r.target_branch_id COLLATE utf8mb4_unicode_ci WHERE r.branch_id=? ORDER BY (r.status IN ('Pending','In Progress')) DESC,r.created_at DESC LIMIT 500`,[b]);
+ const [exits]=await pool.execute(`SELECT m.member_id,m.student_name,m.seat_number,p.requested_end FROM subscription_plans p JOIN members m ON m.application_id COLLATE utf8mb4_unicode_ci=p.application_id COLLATE utf8mb4_unicode_ci WHERE m.branch_id=? AND p.exit_state='Requested' AND m.membership_status IN ('Active','Expired') ORDER BY p.requested_end LIMIT 500`,[b]);
+ const [payments]=await pool.execute(`SELECT p.id,p.member_id,p.kind,p.bill_month,p.status,p.requested_amount,m.student_name,m.seat_number FROM wa_member_payments p JOIN members m ON m.member_id COLLATE utf8mb4_unicode_ci=p.member_id COLLATE utf8mb4_unicode_ci WHERE p.branch_id=? AND p.status IN ('Offered','Awaiting UPI','UPI Review','Cash Review') ORDER BY p.created_at DESC LIMIT 500`,[b]);
+ return {success:true,rows:rows.map(r=>({...r,created_at:formatDateTimeForWeb(r.created_at),reviewed_at:formatDateTimeForWeb(r.reviewed_at)})),exits:exits.map(r=>({...r,requested_end:dateValueKey(r.requested_end)})),payments};
+}
+async function msAdminFile(id){await msEnsure();const [[r]]=await pool.execute('SELECT mime,encrypted_file FROM wa_student_requests WHERE request_id=?',[cleanText(id,100)]);if(!r?.encrypted_file)throw new Error('No complaint attachment');return {success:true,mime:r.mime,base64:admissionFileDecrypt(r.encrypted_file).toString('base64')};}
+async function msReview(data){
+ await msEnsure();const id=cleanText(data?.id,100),action=cleanText(data?.action,24),note=cleanText(data?.note,1500);if(!id||!note||!['Approve','Reject','In Progress','Resolve'].includes(action))throw new Error('Enter an action and staff remarks');
+ const [[r]]=await pool.execute('SELECT request_id,member_id,kind,target_branch_id,target_seat,status,phone FROM wa_student_requests WHERE request_id=?',[id]);if(!r||!['Pending','In Progress'].includes(r.status))throw new Error('Request already closed or not found');
+ if(action==='Approve'){if(r.kind!=='Seat Transfer')throw new Error('Only a seat transfer can be approved here');if(data.verified!==true)throw new Error('Confirm the membership and destination seat before approval');const seat=r.target_seat==null?Number(data.seat):Number(r.target_seat);if(!Number.isInteger(seat)||seat<1||seat>65535)throw new Error('Select an available seat number');return transferMemberSeat({memberId:r.member_id,destinationBranchId:r.target_branch_id,destinationSeatNumber:seat,remarks:note},id);}
+ if(action==='Resolve'&&r.kind==='Seat Transfer')throw new Error('Use Approve or Reject for a transfer');
+ if(action==='Resolve'&&r.kind==='Profile Update'&&data.verified!==true)throw new Error('Confirm that the profile correction has been verified and handled');
+ const status=action==='Reject'?'Rejected':action==='Resolve'?'Resolved':'In Progress';const [updated]=await pool.execute("UPDATE wa_student_requests SET status=?,staff_note=?,reviewed_at=UTC_TIMESTAMP() WHERE request_id=? AND status IN ('Pending','In Progress')",[status,note,id]);if(!updated.affectedRows)throw new Error('Request changed; refresh');
+ let delivery={success:false,status:'Member contact changed or unavailable'};const [[m]]=await pool.execute('SELECT mobile_number,student_name FROM members WHERE member_id=?',[r.member_id]);if(m&&whatsappPhoneE164(m.mobile_number)===r.phone)delivery=await refundNotify({phone:r.phone,name:m.student_name,eventKey:'student_request_update',message:`Your ${r.kind.toLowerCase()} request ${id.slice(0,15)} is ${status.toLowerCase()}. ${note}`,reference:id});return {success:true,status,delivery};
+}
+
 async function wpInbound(phone,name,message,normalized,interactiveId){
  const [[contact]]=await pool.execute('SELECT consent_status FROM whatsapp_contacts WHERE phone_e164=?',[phone]);
+ try{if(await msInbound(phone,name,message,normalized,interactiveId,contact))return true;}catch(e){waLog('STUDENT_SERVICE_FAILED',{error:waError(e)});await sendWhatsAppSessionMessage(phone,name,'member_service_error','Unable to complete this student service request. Please reply HI and try again, or chat with admin. If you already made a payment, do not pay again.');return true;}
  if(interactiveId.startsWith('WP:')){if(contact?.consent_status!=='Opted In'){await sendWhatsAppSessionMessage(phone,name,'payment_consent','Please contact the branch to enable WhatsApp service updates.');return true;}const [,mode,id]=interactiveId.split(':');if(['UPI','CASH'].includes(mode))await wpChoose(phone,name,id,mode==='UPI'?'UPI':'Cash');return true;}
  if(message.mediaId){const [[s]]=await pool.execute('SELECT conversation_state FROM whatsapp_sessions WHERE phone_e164=? AND expires_at>UTC_TIMESTAMP()',[phone]);if(!s?.conversation_state?.startsWith('WP:'))return false;if(contact?.consent_status!=='Opted In')return true;const id=s.conversation_state.slice(3);try{const file=await admissionMedia(message.mediaId);const [updated]=await pool.execute("UPDATE wa_member_payments SET status='UPI Review',mime=?,encrypted_file=?,message_id=? WHERE id=? AND phone=? AND status='Awaiting UPI'",[file.mime,file.encrypted,message.id,id,phone]);if(!updated.affectedRows)throw new Error('No payment awaiting screenshot');await saveWhatsAppSession(phone,name,null,'Idle');await sendWhatsAppSessionMessage(phone,name,'member_payment_received','Payment screenshot received. Our accounts team will verify the actual bank credit. Please do not pay again.');}catch(e){waLog('PAYMENT_UPLOAD_FAILED',{error:waError(e)});await sendWhatsAppSessionMessage(phone,name,'member_payment_upload_error','Unable to accept screenshot. Send a clear image or PDF under 5 MB, or contact the branch.');}return true;}
  const greeting=['HI','HELLO','HEY','START','MENU','GOOD MORNING','GOOD AFTERNOON','GOOD EVENING'].includes(normalized);if(!greeting&&!['PAY','RENEW','BALANCE','DEPOSIT','PAY FEE'].includes(normalized))return false;
- const members=await wpMembers(phone);if(!members.length)return false;if(members.length!==1){const text='More than one membership uses this number. Contact your branch to select the correct account.';await sendWhatsAppSessionMessage(phone,name,'member_multiple',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'WF:CHAT',title:'Chat with Admin'}}]}});return true;}
- const m=members[0];if(greeting){await saveWhatsAppSession(phone,name,m.branch_id,'Idle');const text=`Welcome back. Student ${m.member_id}; seat ${m.seat_number}. Reply PAY for fee balance, RENEW for renewal, DEPOSIT for deposit balance, PHOTO for photograph, DOCUMENTS for secure ID upload, or LEAVE to declare your intended last date.`;await sendWhatsAppSessionMessage(phone,name,'member_menu',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'WF:CHAT',title:'Chat with Admin'}}]}});return true;}
+ const members=await wpMembers(phone);if(!members.length){if(greeting){const former=await msFormerMembers(phone);if(former.length===1){await msMenu(phone,name,former[0]);return true;}}return false;}if(members.length!==1){const text='More than one membership uses this number. Contact your branch to select the correct account.';await sendWhatsAppSessionMessage(phone,name,'member_multiple',text,{type:'button',body:{text},action:{buttons:[{type:'reply',reply:{id:'WF:CHAT',title:'Chat with Admin'}}]}});return true;}
+ const m=members[0];if(greeting){await msMenu(phone,name,m);return true;}
  if(contact?.consent_status!=='Opted In'){await sendWhatsAppSessionMessage(phone,name,'payment_consent','Please contact the branch to enable WhatsApp service updates.');return true;}
  const current=dateKeyInZone().slice(0,7),month=normalized==='RENEW'&&dateValueKey(m.expiry_date)>=dateKeyInZone()?wpNextMonth(dateValueKey(m.expiry_date)):current,kind=normalized==='DEPOSIT'?'deposit':'fee';
  const offer=await wpOffer(m,kind,kind==='deposit'?'':month);if(offer)await admissionDispatch(offer.event);let other=0;if(['PAY','BALANCE','PAY FEE'].includes(normalized)){const [pending]=await pool.execute("SELECT * FROM wa_member_payments WHERE member_id=? AND phone=? AND status IN ('Offered','Awaiting UPI') ORDER BY created_at LIMIT 10",[m.member_id,phone]);for(const p of pending){if(p.id===offer?.id)continue;const result=await wpDispatchOffer({reference_id:p.id},{age:0});if(result.success)other++;}}if(!offer&&!other)await sendWhatsAppSessionMessage(phone,name,'member_payment_no_offer','No new payment is due for that item, or a request is already awaiting administrator verification. Contact your branch for details.');return true;
@@ -3459,6 +3667,24 @@ async function dwApplications(branch){await ensureAdmissionTables();const [rows]
 async function dwApplicationReview(data){await ensureAdmissionTables();const c=await pool.getConnection();let r,p;try{await c.beginTransaction();[[r]]=await c.execute('SELECT * FROM daily_walk_ins WHERE daily_application_id=? FOR UPDATE',[data.applicationId]);if(!r||r.status!=='Pending')throw new Error('Daily application no longer pending');[[p]]=await c.execute('SELECT * FROM wa_daily_payments WHERE application_id=? FOR UPDATE',[r.daily_application_id]);if(!['Approved','Rejected'].includes(data.decision))throw new Error('Invalid decision');const seat=Number(data.seatNumber);if(data.decision==='Approved'){if(!p&&data.paidConfirmed!==true)throw new Error('Confirm manual walk-in fee collected');const [[s]]=await c.execute('SELECT seat_number,status FROM seats WHERE branch_id=? AND seat_number=? FOR UPDATE',[r.branch_id,seat]);if(!Number.isInteger(seat)||seat<1||!s||String(s.status).toLowerCase()!=='available')throw new Error('Select an available seat');const [[used]]=await c.execute("SELECT COUNT(*) n FROM daily_walk_ins WHERE branch_id=? AND visit_date=? AND seat_number=? AND status='Approved'",[r.branch_id,dateValueKey(r.visit_date),seat]);if(used.n)throw new Error('Seat already allocated to a daily visitor');}await c.execute('UPDATE daily_walk_ins SET status=?,seat_number=?,reviewed_date=UTC_TIMESTAMP(),admin_remarks=? WHERE daily_application_id=?',[data.decision,data.decision==='Approved'?seat:null,cleanText(data.remarks,1500),r.daily_application_id]);if(p)await c.execute('UPDATE wa_daily_payments SET status=? WHERE request_id=?',[data.decision==='Approved'?'Completed':'Rejected after payment',p.request_id]);await c.commit();}catch(e){await c.rollback();throw e;}finally{c.release();}const delivery=await refundNotify({phone:r.mobile_number,name:r.student_name,eventKey:'daily_entry_review',message:data.decision==='Approved'?`Daily entry confirmed. Branch ${r.branch_name}; seat ${data.seatNumber}; fee ₹${r.daily_fee}. ${p?'Receipt: '+dwReceipt(p):''}`:'Daily entry not approved. Please contact the branch regarding your payment.',reference:r.daily_application_id});return {success:true,message:'Daily application '+data.decision+'. WhatsApp: '+delivery.status};}
 
 const rpcHandlers = {
+ async waInboxList(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().inbox(args[0]||{});},
+ async waInboxRead(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().markRead(args[0]||{});},
+ async waInboxManage(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().manage(args[0]||{});},
+ async waInboxMember(args,req){wpAdmin(req);return waAdminWorkspace().memberContext(args[0]);},
+ async waInboxPause(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().pause(args[0]||{});},
+ async waEnquiryList(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().enquiries(args[0]||{});},
+ async waEnquiryUpdate(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().updateEnquiry(args[0]||{});},
+ async waEnquiryCreate(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().createEnquiry(args[0]||{});},
+ async waQuickReplies(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().quickReplies();},
+ async waQuickReplySave(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().saveQuickReply(args[0]||{});},
+ async waWorkspaceSummary(args,req){wpAdmin(req);await ensureWhatsAppTables();return waAdminWorkspace().summary(args[0]);},
+ async waWorkspaceSettings(args,req){wpAdmin(req);await ensureAdmissionTables();return {success:true,backgroundJobs,whatsappWebhooksEnabled,mode:stagingMode,documents:await admissionReminderSettings()};},
+ async waOpsList(args,req){wpAdmin(req);await ensureWhatsAppTables();await ensureAdmissionTables();return waOps().list(cleanText(args[0],160));},
+ async waOpsAction(args,req){wpAdmin(req);return waOps().waitAction(args[0]||{});},
+ async waOpsReport(args,req){wpAdmin(req);await ensureWhatsAppTables();return waOps().report(cleanText(args[0],160));},
+ async msAdminList(args,req){wpAdmin(req);return msAdminList(args[0]);},
+ async msAdminFile(args,req){wpAdmin(req);return msAdminFile(args[0]);},
+ async msReview(args,req){wpAdmin(req);await ensureAdmissionTables();return msReview(args[0]);},
  async dwList(args,req){wpAdmin(req);await ensureAdmissionTables();const [rows]=await pool.execute('SELECT request_id,phone,display_name,branch_id,visit_date,status,mode,mime,receipt_number,reference_number,payment_date,delivery_status,application_id,reason FROM wa_daily_payments WHERE branch_id=? ORDER BY visit_date DESC,request_id DESC',[args[0]]);return {success:true,rows};},
  async dwFile(args,req){wpAdmin(req);const [[r]]=await pool.execute('SELECT mime,encrypted_file FROM wa_daily_payments WHERE request_id=?',[args[0]]);if(!r?.encrypted_file)throw new Error('Screenshot unavailable');return {success:true,mime:r.mime,base64:admissionFileDecrypt(r.encrypted_file).toString('base64')};},
  async dwReview(args,req){wpAdmin(req);return dwReview(args[0]);},
@@ -3582,7 +3808,7 @@ app.get('/', (_req, res) => {
 app.get('/api/health', asyncRoute(async (_req, res) => {
   await pool.query('SELECT 1');
   await ensureAdmissionTables();
-  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.16.2', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
+  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.17.0-rc.2', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
 }));
 
 
@@ -3644,7 +3870,7 @@ app.use((error, _req, res, _next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Studyhall Node API v1.16.2 listening on port ${PORT}`);
+  console.log(`Studyhall Node API v1.17.0-rc.2 listening on port ${PORT}`);
   waLog('INSTANCE_STARTED',{instance:WA_INSTANCE,startedAt:WA_STARTED,diagnosticsEnabled:true});
   waStartupChecks().catch(error=>waLog('STARTUP_CHECK_FAILED',{error:waError(error)}));
   if(backgroundJobs){
@@ -3660,3 +3886,4 @@ process.on('SIGTERM', async () => {
   await pool.end().catch(() => {});
   process.exit(0);
 });
+
