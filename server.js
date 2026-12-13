@@ -115,7 +115,7 @@ const waPaths = ['/api/whatsapp/webhook','/webhook'];
 app.use((req,res,next)=>{
   if(waPaths.includes(req.path)) {
     const requestId=crypto.randomUUID();
-    res.set('X-Studyhall-Version','1.17.0-rc.2');
+    res.set('X-Studyhall-Version','1.17.0-rc.3');
     res.set('X-Studyhall-Instance',WA_INSTANCE);
     res.set('X-Studyhall-Request',requestId);
     res.set('Cache-Control','no-store');
@@ -152,7 +152,7 @@ app.post('/api/auth/logout',(req,res)=>{res.set('Cache-Control','no-store');staf
 app.get('/api/whatsapp/diagnostics',(req,res)=>{
   res.set('Cache-Control','no-store');
   if(!staffAuth.verify(req))return res.status(401).json({success:false,message:'Admin login required'});
-  return res.json({version:'1.17.0-rc.2',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
+  return res.json({version:'1.17.0-rc.3',instance:WA_INSTANCE,startedAt:WA_STARTED,storage:'in-memory, current instance only',counts:waCounts,events:waEvents});
 });
 
 app.use((_req, res, next) => {
@@ -2949,6 +2949,9 @@ async function handleWhatsAppInboundMessage(message) {
   const msgId = cleanText(message.id, 255);
   waLog('INCOMING',{phone,messageId:msgId,text:waText(incoming),interactiveId,hasMedia:!!message.mediaId});
   await ensureWhatsAppTables();
+  // Complete schema preflight before recording a message as seen.
+  // A failed migration must not consume a retryable inbound event.
+  await ensureAdmissionTables();
   if (msgId) {
     const [seen] = await pool.execute(`SELECT id FROM whatsapp_message_logs WHERE provider_message_id=? LIMIT 1`, [msgId]);
     if (seen.length) {waLog('INCOMING_DUPLICATE',{messageId:msgId});return;}
@@ -3086,7 +3089,9 @@ function ensureAdmissionTables() {
     const marker = '-- v1.14.0 WhatsApp admissions and student documents';
     const offset = fullSql.indexOf(marker);
     if (offset < 0) throw new Error('Admission schema section missing');
-    const sql = fullSql.slice(offset + marker.length);
+    // Strip full-line SQL comments before splitting the controlled DDL file.
+    // A semicolon inside a comment is not a statement delimiter.
+    const sql = fullSql.slice(offset + marker.length).replace(/^[ \t]*--[^\r\n]*$/gm, '');
     for (const statement of sql.split(';').map(s=>s.trim()).filter(Boolean)) await pool.query(statement);
   }).catch(e=>{admissionSchemaPromise=null;throw e});
   return admissionSchemaPromise;
@@ -3808,7 +3813,7 @@ app.get('/', (_req, res) => {
 app.get('/api/health', asyncRoute(async (_req, res) => {
   await pool.query('SELECT 1');
   await ensureAdmissionTables();
-  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.17.0-rc.2', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
+  res.json({ ok: true, service: 'studyhall-api', database: 'connected', version: '1.17.0-rc.3', instance: WA_INSTANCE, startedAt: WA_STARTED, admissionSchema: 'ready', staffKeyRequired: true, keylessTestMode: false, staffAuthRequired:true, backgroundJobs, whatsappWebhooksEnabled });
 }));
 
 
@@ -3870,7 +3875,7 @@ app.use((error, _req, res, _next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Studyhall Node API v1.17.0-rc.2 listening on port ${PORT}`);
+  console.log(`Studyhall Node API v1.17.0-rc.3 listening on port ${PORT}`);
   waLog('INSTANCE_STARTED',{instance:WA_INSTANCE,startedAt:WA_STARTED,diagnosticsEnabled:true});
   waStartupChecks().catch(error=>waLog('STARTUP_CHECK_FAILED',{error:waError(error)}));
   if(backgroundJobs){

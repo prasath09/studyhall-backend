@@ -481,7 +481,7 @@ CREATE TABLE IF NOT EXISTS whatsapp_visitor_profiles (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
--- v1.16.3 Student Requests (additive; existing data retained)
+-- v1.16.3 Student Requests (additive, existing data retained)
 CREATE TABLE IF NOT EXISTS wa_student_requests (
  request_id VARCHAR(100) NOT NULL PRIMARY KEY, member_id VARCHAR(160) NOT NULL,
  phone VARCHAR(24) NOT NULL, branch_id VARCHAR(160) NOT NULL, source_seat SMALLINT UNSIGNED NULL,
